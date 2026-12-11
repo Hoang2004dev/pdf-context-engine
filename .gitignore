@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.venv/
+.venv-linux/
+/.codex_runtime/
+output/*
+!output/.gitkeep
+input/*
+!input/.gitkeep
+
+state/
+
+output_v33/*
+archive/output_legacy/

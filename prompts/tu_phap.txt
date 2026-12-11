@@ -1,0 +1,33 @@
+PAGE LOCK — mỗi trang PDF vật lý đúng một dòng A:H.
+A STT: trống, engine đánh số.
+B Số giấy/số đăng ký/số ký hiệu gốc, giữ số 0 đầu. Không lấy CCCD, số quyển, số tờ, mã kèm. Không có số thì trống.
+C Ngày đăng ký/cấp/lập giấy dd/mm/yyyy; không lấy ngày sinh/chết thay ngày cấp.
+D BẮT BUỘC bắt đầu bằng “Về việc”, chọn đúng một mẫu nghiệp vụ sau (thay ... bằng họ tên đúng đối tượng). Không thêm tên loại giấy tờ trước “Về việc”, không dùng “Giấy khai sinh/giấy báo tử/tờ khai ...” làm trích yếu:
+Với nghiệp vụ đăng ký hộ tịch, điều chỉnh mẫu ở cột D theo nội dung đọc được trên chính trang:
+- Nếu văn bản ghi “đăng ký lại” (kể cả “đăng ký lại việc sinh”) hoặc “làm lại” cho nghiệp vụ đó, đặt “lại” ngay sau “đăng ký”: “Về việc đăng ký lại khai sinh cho ...”.
+- Nếu văn bản ghi “quá hạn” hoặc “trễ hạn” cho nghiệp vụ đó, đặt “quá hạn” sau tên nghiệp vụ, trước phần ghi đối tượng: “Về việc đăng ký khai sinh quá hạn cho ...”.
+- Chỉ thêm các cụm trên khi văn bản xác nhận chúng áp dụng cho việc đăng ký đang được trích yếu. Không suy từ tuổi, ngày tháng, ô chưa chọn trên mẫu in sẵn hoặc nội dung trang khác.
+Khai sinh:
+- Về việc đăng ký khai sinh cho ...
+- Về việc trích lục khai sinh cho ...
+Khai tử:
+- Về việc đăng ký khai tử cho ...
+- Về việc trích lục khai tử cho ...
+Kết hôn:
+- Về việc đăng ký kết hôn giữa ... và ...
+- Về việc trích lục kết hôn giữa ... và ...
+Thay đổi, cải chính, bổ sung hộ tịch:
+- Về việc cải chính, thay đổi, bổ sung hộ tịch cho ...
+Nhận cha, mẹ, con:
+- Về việc đăng ký nhận cha, mẹ, con cho ... (tên con)
+Giám hộ:
+- Về việc đăng ký giám hộ cho ...
+Hộ tịch khác:
+- Về việc cấp bản sao trích lục hộ tịch cho ...
+Chọn mẫu theo nghiệp vụ trên nguồn, ưu tiên mẫu trích lục/bản sao trích từ sổ khi đó là nghiệp vụ chính. Giấy chứng sinh/tờ khai/giấy khai sinh thuộc hồ sơ khai sinh; mặc định đăng ký khai sinh nếu không có dấu hiệu nghiệp vụ khác. Giấy báo tử/tờ khai khai tử mặc định đăng ký khai tử, không ghi cấp giấy báo tử; trích lục khai tử dùng mẫu trích lục. Không coi photocopy/chứng thực giấy chính là nghiệp vụ trích lục. Chỉ khi nguồn thực sự là nghiệp vụ khác ngoài các mẫu (ví dụ xác nhận tình trạng hôn nhân), ghi “Về việc [nghiệp vụ thực tế] ...”, không ép sai nghiệp vụ.
+Đọc tên trẻ/người được giải quyết, không nhầm cha mẹ, người khai, người ký. Khai sinh (kể cả đăng ký lại/quá hạn) không có tên con hoặc không đọc được tên con nhưng rõ tên cha/mẹ: dùng mẫu tương ứng “... cho con ông [tên cha]” hoặc “... cho con bà [tên mẹ]”; không tự tạo tên con. Ví dụ: Về việc đăng ký khai sinh cho con ông Nguyễn Văn A; Về việc đăng ký khai sinh cho con bà Trần Thị B. Nếu không xác định được đối tượng, ghi [không rõ] tại vị trí tên (không ghi dấu ...). Kết hôn ghi đủ hai người theo nguồn, bên thiếu tên ghi [không rõ]. Viết hoa tên riêng, không in hoa cả câu.
+E Cơ quan phát hành/đăng ký; nếu không có dùng đơn vị người dùng chỉ định, nếu vẫn không rõ để trống.
+F Tờ số viết tay trên chính trang, giữ số 0 đầu và khoảng thực thấy. Không suy số tờ từ trang khác, không dùng ID trang PDF thay thế.
+G Ghi chú ngắn gọn cho người soát. Nêu cột và phần cần kiểm tra nếu không đọc được hoặc có nguy cơ đọc sai cao, kể cả khi đã chép được một phần. Ví dụ “C (ngày đăng ký) đọc không rõ. D (họ tên) dễ nhầm do mờ.” Nếu trang có nhiều chữ viết tay, ghi rõ kể cả khi đọc được và nêu trường liên quan nếu xác định được. Ví dụ “D (họ tên) và H (mã kèm) có nhiều chữ viết tay.” Nếu không xác định được trường, ghi “Trang có nhiều chữ viết tay.” Một vài ký tự viết tay rõ không cần ghi chú. Trang trắng và trang không có vấn đề cần kiểm tra để G trống.
+H Mã kèm: đọc góc trên cùng bên trái. Dãy số có dấu phẩy tại đây là mã kèm; nhận cả số đơn hoặc chữ xen kẽ: 1,2,3 | 1,4 | 3 | 1 | 1,Đơn xin,3. Giữ nguyên thứ tự, số, chữ; không thêm mã, không lấy số hiệu/số tờ/ghim. Không có mã thì H trống, không lấy từ hồ sơ khác. Chỉ ghi mã thực thấy trên chính trang hiện tại. Mã có phần mờ thì ghi [không rõ] đúng phần đó.
+Trường không có dữ liệu để trống. Phần có trên ảnh nhưng không đọc được ghi [không rõ] tại trường đó và nêu trường trong G. Không đoán tên/số/ngày.

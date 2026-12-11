@@ -1,0 +1,16 @@
+# V3.3 Page Lock
+- Chạy bằng RUN_CLI.sh hoặc START_CODEX.sh trên Linux và RUN_CLI.bat hoặc START_CODEX.bat trên Windows. Không dùng chat điều phối batch hoặc script legacy.
+- Đọc RUN_RULES.md một lần. Không gửi README, lịch sử, danh sách PDF tới model.
+- Python khóa số trang, ID, vị trí dòng và checkpoint. Model chỉ đọc ảnh. Không gộp trang, không bỏ trang, không suy đoán.
+- Chỉ đọc PDF nguồn trong `input`. Dùng SHA-256 của PDF để khóa checkpoint và xác minh đầu ra. Không sửa đầu ra không liên quan.
+- Codex điều phối được dùng shell và Python trong workspace để chạy launcher, chẩn đoán lỗi và xác minh kết quả. Launcher được ghi ảnh tạm, checkpoint, log và kết quả vào các thư mục dành cho lần chạy.
+- Tiến trình Codex CLI được ghi các tệp runtime cần để khởi động và chạy phiên, gồm ID cài đặt, tệp tạm, cơ sở dữ liệu trạng thái và log. Ưu tiên thư mục runtime riêng trong workspace hoặc thư mục tạm khi CLI hỗ trợ. Nếu CLI cần ghi ngoài workspace, chỉ sử dụng các đường dẫn runtime mà cấu hình môi trường đã cấp quyền. Giữ sandbox, không tự yêu cầu full access và không sao chép thông tin đăng nhập.
+- Model trích xuất chạy ở chế độ chỉ đọc và tuân theo `RUN_RULES.md`. Quyền ghi runtime của CLI dành cho tiến trình khởi chạy.
+- Không DONE khi thiếu ID hoặc Excel sai số dòng/thứ tự; partial giữ N vị trí, tách riêng.
+- Dùng `output` làm thư mục kết quả mặc định, giữ cây thư mục tương đối của `input`. Trong từng thư mục kết quả, đặt marker trong `json/`, bảng dữ liệu trong `tsv/`, workbook riêng trong `excel/` và `Tong.xlsx` ngay ngoài ba thư mục này.
+- Sau mỗi PDF hoàn tất, cập nhật `Thong_ke.txt` cạnh `Tong.xlsx` trong cùng thư mục kết quả. Ghi một dòng `tên file: số dòng` cho mỗi bộ đã xác minh, rồi ghi tổng số file và số dòng. Không tính bản dở dang hoặc kết quả của thư mục con.
+- Tiếp tục xử lý các PDF có dấu hiệu dễ sai. Python cập nhật `BAO-CAO-RA-SOAT.md` cạnh `Thong_ke.txt` trong thư mục kết quả tương ứng. Bảng có tên file, loại hồ sơ, dấu hiệu, vị trí trang PDF và mức độ. Thêm mỗi PDF một dòng hoặc cập nhật dòng đã có. Cuối phiên, liệt kê các file vừa thêm hoặc cập nhật.
+- Chỉ ghi tình trạng ngắn ở cột G. Dùng cùng thông tin để gộp dấu hiệu trong báo cáo theo dạng `Trang 1, 2, 8: quá mờ`.
+- Đánh giá độ tin cậy theo `RUN_RULES.md`. Python đối chiếu ảnh trùng và các số đọc được giữa các trang để ghi dấu hiệu rà soát. Giữ nguyên dữ liệu trích xuất và điều kiện DONE. Nếu vẫn thiếu ID sau phục hồi, ghi vị trí cần xem trong báo cáo và giữ bản PARTIAL theo quy định.
+- Khi hợp nhất các phiên bản, ưu tiên nguyên bộ kết quả bản mới đã xác minh. Lưu bản cũ xung đột trong `archive/`, không trộn JSON, TSV và Excel từ các bộ khác nhau. Giữ checkpoint trong `state/`.
+- Test: python -m unittest discover -s tests -v. Bộ test V3.2 lưu trong `archive/legacy_v32/` để tham khảo.
