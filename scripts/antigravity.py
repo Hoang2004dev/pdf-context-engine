@@ -23,19 +23,20 @@ class ToolUseError(ProtocolError):
     pass
 
 
-def command(executable, work):
+def command(executable, work, *, text_source=False):
     agent = work / '.agents' / 'agents' / f'{AGENT_NAME}.md'
     agent.parent.mkdir(parents=True)
+    source = 'the supplied OCR text' if text_source else 'the attached images'
     agent.write_text(
         '---\n'
         f'name: {AGENT_NAME}\n'
-        'description: Extract data from attached page images and return JSON.\n'
+        f'description: Extract data from {source} and return JSON.\n'
         'tools: []\n'
         'mainAgent: true\n'
         'subagent: false\n'
         'commandExecutionPolicy: "off"\n'
         '---\n'
-        'Read only the attached images. Return the requested JSON and never use tools.\n',
+        f'Read only {source}. Return the requested JSON and never use tools.\n',
         encoding='utf-8',
     )
     return [*executable, 'acp', '--sandbox', '--include-default-customizations=false', '--agent', AGENT_NAME]
@@ -118,7 +119,9 @@ class Stream:
         result = message.get('result', {})
         if current == 'initialize':
             capabilities = result.get('agentCapabilities', {}).get('promptCapabilities', {})
-            if result.get('protocolVersion') != 1 or not capabilities.get('image'):
+            if result.get('protocolVersion') != 1:
+                raise ProtocolError('Antigravity CLI không hỗ trợ phiên bản ACP yêu cầu.')
+            if self.images and not capabilities.get('image'):
                 raise ProtocolError('Phiên bản Antigravity CLI không hỗ trợ ảnh qua ACP. Cập nhật agy.')
             self.request('session/new', cwd=str(self.work), mcpServers=[])
         elif current == 'session/new':

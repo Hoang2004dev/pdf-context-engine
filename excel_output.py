@@ -1,19 +1,10 @@
-# -*- coding: utf-8 -*-
-"""Chuyen TSV/CSV muc luc sang Excel va gop tung thu muc thanh Tong.xlsx.
-Mac dinh: thu muc output nam cung cap voi script. Khong doc/ghi de PDF.
-Chay: python tsv_to_excel.py [--root DUONG_DAN]
-Thu vien: pip install openpyxl
-"""
+"""Write and combine Page Lock Excel workbooks."""
 from __future__ import annotations
 
-import argparse
 import copy
-import csv
 import os
 import re
-import sys
 import tempfile
-import time
 import unicodedata
 from pathlib import Path
 from datetime import datetime
@@ -21,39 +12,27 @@ import textwrap
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.cell.cell import MergedCell
-from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.styles import PatternFill
 from openpyxl.utils import get_column_letter
 
-HEADERS = (
-    'STT', 'Số, ký hiệu văn bản', 'Ngày tháng văn bản',
-    'Tên loại và trích yếu nội dung văn bản', 'Tác giả văn bản',
-    'Tờ số/ Trang số', 'Ghi chú', 'Mã kèm theo',
-)
 KEYWORD = '[không rõ]'
 RED = 'FFFF0000'
 FOLIO_UNKNOWN_COLOR = 'FF000000'
 ERROR_FILL = PatternFill('solid', fgColor=RED)
 FOLIO_NUMBER = re.compile(r'[0-9]+')
 FOLIO_NUMBER_OR_RANGE = re.compile(r'([0-9]+)(?:\s*[-–—]\s*([0-9]+))?')
+LEADING_DOC_NUMBER = re.compile(r'^\s*(\d+)')
+DOC_NUMBER_NOTE_PREFIXES = (
+    'Số ký hiệu nhảy cóc từ ',
+    'Số ký hiệu trước lớn hơn sau: ',
+)
 INVALID = re.compile(r'[\\/*?:\[\]]')
-EXCEL_EXT = {'.xlsx', '.xlsm'}
-TEXT_EXT = {'.tsv', '.csv'}
 TONG = 'Tong.xlsx'
 TEMPLATE = Path(__file__).resolve().parent / 'MAU.xlsx'
 
 
 def norm(s):
     return unicodedata.normalize('NFC', str(s)).casefold()
-
-
-def header_key(s):
-    return re.sub(r'\s+', '', norm(s).strip())
-
-
-def generated(p):
-    name = p.name.casefold()
-    return (name.startswith(('~$', '.__excel_', 'tong_hop_excel_'))
-            or name in {'tong.xlsx', 'tong.xlsm', 'mau.xlsx', 'mau(1).xlsx', 'mau (1).xlsx'})
 
 
 def safe_title(name, used):
@@ -70,41 +49,6 @@ def safe_title(name, used):
 def sort_key(p):
     return tuple((0, int(x)) if x.isdigit() else (1, x.casefold())
                  for x in re.split(r'(\d+)', p.name))
-
-
-def read_rows(path):
-    # UTF-8 BOM cua engine; ho tro ca UTF-16 Excel export.
-    raw = path.read_bytes()
-    encoding = 'utf-16' if raw.startswith((b'\xff\xfe', b'\xfe\xff')) else 'utf-8-sig'
-    text = raw.decode(encoding)
-    if path.suffix.lower() == '.tsv':
-        # Engine ghi TSV thu cong, khong escape dau ngoac kep.
-        rows = [line.split('\t') for line in text.splitlines() if line.strip()]
-    else:
-        import io
-        try:
-            dialect = csv.Sniffer().sniff(text[:8192], delimiters=',;\t')
-        except csv.Error:
-            dialect = 'excel'
-        rows = [r for r in csv.reader(io.StringIO(text, newline=''), dialect)
-                if any(x.strip() for x in r)]
-    if not rows:
-        raise ValueError('File rỗng, không có header.')
-    keys = tuple(map(header_key, rows[0]))
-    expected = tuple(map(header_key, HEADERS))
-    if keys not in (expected, expected[:7]):
-        raise ValueError('Header không đúng mẫu mục lục TSV/CSV 7 hoặc 8 cột.')
-    count = len(keys)
-    result = []
-    for i, row in enumerate(rows[1:], 2):
-        if len(row) > count:
-            raise ValueError(f'Dòng dữ liệu {i}: thừa cột ({len(row)}/{count}).')
-        # Chap nhan cac cot rong cuoi dong bi cat bo.
-        row = list(row) + [''] * (8-len(row))
-        if count == 7:
-            row[6] = ''  # Mẫu 7 cột cũ không xuất ghi chú.
-        result.append(row)
-    return result
 
 
 def format_folio_rows(rows):
@@ -130,8 +74,130 @@ def format_folio_rows(rows):
     return formatted
 
 
-def mark_errors(ws):
+EMPTY_CHECK_COLUMNS = {
+    'van-ban-di': (2, 3, 4, 6),
+    'tu-phap': (2, 3, 4, 6, 8),
+}
+ALL_EMPTY_CHECK_COLUMNS = (2, 3, 4, 6, 8)
+
+
+def empty_highlight_columns(route: str | None = None) -> tuple[int, ...]:
+    """Return 1-based data columns to mark red when empty (B, C, D, F, and H unless van-ban-di)."""
+    return EMPTY_CHECK_COLUMNS.get(route, ALL_EMPTY_CHECK_COLUMNS)
+
+
+def _is_empty(value) -> bool:
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def has_error_fill(cell) -> bool:
+    """Return True if the cell already has solid red error highlighting."""
+    fill = cell.fill
+    return (
+        fill is not None
+        and fill.fill_type == 'solid'
+        and fill.fgColor is not None
+        and fill.fgColor.type == 'rgb'
+        and fill.fgColor.rgb == RED
+    )
+
+
+def non_consecutive_folio_rows(row_values, *, blank_rows=frozenset()) -> set[int]:
+    """Return 1-based Excel row indices whose column F breaks consecutive integer order."""
+    bad_rows: set[int] = set()
+    prev: tuple[int, int] | None = None
+    for row_idx, val in row_values:
+        if row_idx in blank_rows:
+            prev = None
+            continue
+        text = '' if val is None else str(val).strip()
+        match = FOLIO_NUMBER_OR_RANGE.fullmatch(text)
+        if match is None:
+            prev = None
+            continue
+        start_s, end_s = match.groups()
+        start = int(start_s)
+        end = int(end_s) if end_s is not None else start
+        if prev is not None:
+            prev_row, prev_end = prev
+            if start != prev_end + 1:
+                bad_rows.add(prev_row)
+                bad_rows.add(row_idx)
+        if end < start:
+            bad_rows.add(row_idx)
+            prev = None
+            continue
+        prev = (row_idx, end)
+    return bad_rows
+
+
+def is_doc_number_note(value) -> bool:
+    """Return True if value is a Python-generated column B sequence note for column G."""
+    return isinstance(value, str) and value.startswith(DOC_NUMBER_NOTE_PREFIXES)
+
+
+def doc_number_anomalies(
+    row_values,
+    *,
+    route=None,
+    blank_rows=frozenset(),
+) -> tuple[dict[int, str], set[int]]:
+    """Return (column G notes, 1-based Excel rows to mark red in column B) for tu-phap."""
+    if route != 'tu-phap':
+        return {}, set()
+    notes: dict[int, str] = {}
+    bad_rows: set[int] = set()
+    prev: tuple[int, int] | None = None
+    for row_idx, val in row_values:
+        if row_idx in blank_rows:
+            prev = None
+            continue
+        text = '' if val is None else str(val).strip()
+        match = LEADING_DOC_NUMBER.match(text) if text else None
+        if match is None:
+            prev = None
+            continue
+        curr_num = int(match.group(1))
+        if prev is not None:
+            prev_row, prev_num = prev
+            if curr_num > prev_num + 1:
+                notes[row_idx] = f'Số ký hiệu nhảy cóc từ {prev_num} -> {curr_num}'
+                bad_rows.add(prev_row)
+                bad_rows.add(row_idx)
+            elif prev_num > curr_num:
+                notes[row_idx] = f'Số ký hiệu trước lớn hơn sau: {prev_num} -> {curr_num}'
+                bad_rows.add(prev_row)
+                bad_rows.add(row_idx)
+        prev = (row_idx, curr_num)
+    return notes, bad_rows
+
+
+def doc_number_notes(row_values, *, route=None, blank_rows=frozenset()) -> dict[int, str]:
+    """Return 1-based Excel row notes in column G for tu-phap doc-number jumps or inversions."""
+    return doc_number_anomalies(row_values, route=route, blank_rows=blank_rows)[0]
+
+
+def mark_errors(ws, *, empty_cols=(), blank_rows=frozenset(), check_folio_order=False, route=None):
+    """Highlight [không rõ], missing required cells, and broken B/F sequence cells in red."""
     count = 0
+    empty_set = set(empty_cols)
+    bad_folio_rows = (
+        non_consecutive_folio_rows(
+            ((r, ws.cell(r, 6).value) for r in range(5, ws.max_row + 1)),
+            blank_rows=blank_rows,
+        )
+        if check_folio_order
+        else set()
+    )
+    _, bad_doc_rows = (
+        doc_number_anomalies(
+            ((r, ws.cell(r, 2).value) for r in range(5, ws.max_row + 1)),
+            route=route,
+            blank_rows=blank_rows,
+        )
+        if route == 'tu-phap'
+        else ({}, set())
+    )
     for row in ws.iter_rows():
         for cell in row:
             if isinstance(cell.value, str) and KEYWORD in norm(cell.value):
@@ -140,8 +206,28 @@ def mark_errors(ws):
                 font.color = FOLIO_UNKNOWN_COLOR if cell.column == 6 and cell.row >= 5 else 'FFFFFFFF'
                 cell.font = font
                 count += 1
-    if count:
-        ws.sheet_properties.tabColor = RED
+            elif cell.column == 6 and cell.row in bad_folio_rows:
+                cell.fill = ERROR_FILL
+                font = copy.copy(cell.font)
+                font.color = FOLIO_UNKNOWN_COLOR
+                cell.font = font
+                count += 1
+            elif cell.column == 2 and cell.row in bad_doc_rows:
+                cell.fill = ERROR_FILL
+                count += 1
+            elif (
+                cell.row >= 5
+                and cell.row not in blank_rows
+                and cell.column in empty_set
+                and _is_empty(cell.value)
+            ):
+                cell.fill = ERROR_FILL
+                count += 1
+            elif cell.row >= 5 and has_error_fill(cell):
+                count += 1
+    tab_color = ws.sheet_properties.tabColor
+    if tab_color is not None and getattr(tab_color, 'rgb', None) == RED:
+        ws.sheet_properties.tabColor = None
     return count
 
 
@@ -179,13 +265,14 @@ def unfreeze(ws):
     ws.sheet_view.topLeftCell = None
 
 
-def convert(path, dest, *, replace=False, partial=False):
-    rows = format_folio_rows(read_rows(path))
+def write_excel(rows, dest, *, replace=False, partial=False, route=None, blank_rows=None):
+    """Write the page rows directly into a workbook based on the Excel template."""
+    rows = format_folio_rows(rows)
     # Dùng workbook mẫu thật để giữ font, viền, căn lề và kích thước A:G.
     # Mẫu được đóng gói cùng script; không sửa workbook mẫu trên đĩa.
     wb = load_workbook(TEMPLATE)
     ws = wb.active
-    ws.title = safe_title(path.stem, set())
+    ws.title = safe_title(dest.stem, set())
     try:
         body_styles = [copy.copy(ws.cell(5,c)._style) for c in range(1,8)]
         ws.delete_rows(5, max(0, ws.max_row-4))
@@ -195,13 +282,13 @@ def convert(path, dest, *, replace=False, partial=False):
         for r in (1,2,3):
             ws.unmerge_cells(f'A{r}:G{r}')
             ws.merge_cells(f'A{r}:H{r}')
-        ws['A2'] = f'Số hồ sơ: {path.stem}'
+        ws['A2'] = f'Số hồ sơ: {dest.stem}'
         if partial:
             ws['A1'] = 'MỤC LỤC CHƯA HOÀN THÀNH — CẦN KIỂM TRA'
             ws['A1'].fill = PatternFill(fill_type='solid',fgColor='FFF2CC')
             ws.sheet_properties.tabColor = 'FFC000'
         ws['A3'] = f'Năm: {first_year(rows)}'
-        ws['H4'] = HEADERS[7]
+        ws['H4'] = 'Mã kèm theo'
         ws['H4']._style = copy.copy(ws['G4']._style)
         ws.column_dimensions['H'].width = 23
         body_styles.append(copy.copy(body_styles[6]))
@@ -210,21 +297,30 @@ def convert(path, dest, *, replace=False, partial=False):
         ws.row_dimensions[2].height = 29
         ws.row_dimensions[3].height = 29
         ws.row_dimensions[4].height = 82
+        blank_set = frozenset(blank_rows or ())
+        col_g_notes = doc_number_notes(
+            ((r, row[1]) for r, row in enumerate(rows, 5)),
+            route=route,
+            blank_rows=blank_set,
+        )
         for r, row in enumerate(rows, 5):
             lines = 1
             for c, value in enumerate(row, 1):
                 cell = ws.cell(r,c)
                 cell._style = copy.copy(body_styles[c-1])
+                if c == 7:
+                    value = col_g_notes.get(r, '')
                 if value != '':
                     if c == 1 and re.fullmatch(r'[1-9]\d*', value):
                         cell.value = int(value)
                     else:
                         cell.value = value
                         cell.data_type = 's'  # giữ số 0 đầu và mã, không chạy công thức
-                # 18pt Times New Roman: ước lượng số dòng hiển thị để không cắt chữ.
-                width = ws.column_dimensions[get_column_letter(c)].width
-                chars = max(4, int(width * 0.72))
-                lines = max(lines, sum(max(1,len(textwrap.wrap(part, width=chars))) for part in value.split('\n')))
+                if value != '':
+                    # 18pt Times New Roman: ước lượng số dòng hiển thị để không cắt chữ.
+                    width = ws.column_dimensions[get_column_letter(c)].width
+                    chars = max(4, int(width * 0.72))
+                    lines = max(lines, sum(max(1,len(textwrap.wrap(part, width=chars))) for part in value.split('\n')))
             ws.row_dimensions[r].height = min(409, max(26, 24*lines+5))
         unfreeze(ws)
         ws.page_setup.orientation = 'landscape'
@@ -235,7 +331,13 @@ def convert(path, dest, *, replace=False, partial=False):
         ws.print_area = f'A1:H{max(4,4+len(rows))}'
         # Không cố định hàng trên màn hình và không lặp hàng tiêu đề khi in.
         ws.print_title_rows = None
-        errors = mark_errors(ws)
+        errors = mark_errors(
+            ws,
+            empty_cols=empty_highlight_columns(route),
+            blank_rows=blank_set,
+            check_folio_order=True,
+            route=route,
+        )
         save_atomic(wb,dest,replace=replace)
         return len(rows),errors
     finally:
@@ -252,17 +354,19 @@ def copy_sheet(src, dst):
             if cell.value is None and not cell.has_style and not cell.comment and not cell.hyperlink:
                 continue
             t = dst.cell(cell.row,cell.column)
-            t.value = cell.value
-            t.data_type = cell.data_type
+            body_note = cell.column == 7 and cell.row >= 5 and not is_doc_number_note(cell.value)
+            if not body_note:
+                t.value = cell.value
+                t.data_type = cell.data_type
             if cell.has_style:
                 k = cell.style_id
                 if k not in styles:
                     styles[k] = tuple(copy.copy(getattr(cell,a)) for a in
                                       ('font','fill','border','alignment','number_format','protection'))
                 t.font,t.fill,t.border,t.alignment,t.number_format,t.protection = styles[k]
-            if cell.hyperlink:
+            if cell.hyperlink and not body_note:
                 t._hyperlink = copy.copy(cell.hyperlink)
-            if cell.comment:
+            if cell.comment and not body_note:
                 t.comment = copy.copy(cell.comment)
     for key, dim in src.column_dimensions.items():
         d = dst.column_dimensions[key]
@@ -297,7 +401,7 @@ def copy_sheet(src, dst):
             dst.conditional_formatting.add(str(region.sqref), copy.deepcopy(rule))
     for validation in src.data_validations.dataValidation:
         dst.add_data_validation(copy.deepcopy(validation))
-    return mark_errors(dst)
+    return mark_errors(dst, empty_cols=())
 
 
 def combine(folder, files):
@@ -324,88 +428,3 @@ def combine(folder, files):
         return count,errors
     finally:
         wb.close()
-
-
-
-def export_completed(path, *, refresh=False, merge=True):
-    """Export a completed TSV only; aggregate Excel siblings, never child folders."""
-    path = Path(path).resolve()
-    dest = path.with_suffix('.xlsx')
-    if not dest.exists() or refresh:
-        convert(path, dest, replace=refresh)
-    result = {'excel': str(dest)}
-    if merge:
-        siblings = sorted((p for p in dest.parent.iterdir()
-                           if p.is_file() and p.suffix.lower() in EXCEL_EXT
-                           and not generated(p)), key=sort_key)
-        combine(dest.parent, siblings)
-        result['tong'] = str(dest.parent / TONG)
-    return result
-
-
-def run(root, *, refresh=False):
-    totals = dict(converted=0, skipped=0, merged=0, errors=0, failed=0)
-    for current, dirs, names in os.walk(root):
-        dirs[:] = sorted(d for d in dirs if not d.startswith('.'))
-        folder = Path(current)
-        entries = sorted((folder/n for n in names if not generated(folder/n)), key=sort_key)
-        text_files = [p for p in entries if p.suffix.lower() in TEXT_EXT]
-        excel_files = [p for p in entries if p.suffix.lower() in EXCEL_EXT]
-        existing = {p.stem.casefold():p for p in excel_files}
-        failed_here = False
-        for p in text_files:
-            old = existing.get(p.stem.casefold())
-            if old is not None and (not refresh or old.suffix.lower() != '.xlsx'):
-                totals['skipped'] += 1
-                continue
-            dest = old if old is not None else p.with_suffix('.xlsx')
-            try:
-                rows,errors = convert(p,dest,replace=refresh)
-                existing[p.stem.casefold()] = dest
-                if dest not in excel_files:
-                    excel_files.append(dest)
-                totals['converted'] += 1
-                print(f'  OK {p.relative_to(root)} -> {dest.name} | {rows} dòng | {errors} ô đỏ',flush=True)
-            except Exception as e:
-                failed_here = True
-                totals['failed'] += 1
-                print(f'  LỖI {p.relative_to(root)}: {e}',flush=True)
-        # Khong gop file thu muc con vao thu muc cha.
-        if excel_files:
-            if failed_here:
-                print(f'  BỎ QUA Tong: {folder} (còn file chuyển đổi lỗi)',flush=True)
-                continue
-            try:
-                count,errors = combine(folder, sorted(excel_files,key=sort_key))
-                totals['merged'] += 1
-                totals['errors'] += errors
-                print(f'  TONG {folder / TONG} | {count} sheet | {errors} ô đỏ',flush=True)
-            except Exception as e:
-                totals['failed'] += 1
-                print(f'  LỖI gộp {folder}: {e}',flush=True)
-    return totals
-
-
-def main():
-    for stream in (sys.stdout,sys.stderr):
-        if hasattr(stream,'reconfigure'):
-            stream.reconfigure(encoding='utf-8', errors='replace')
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--root',type=Path,default=Path(__file__).resolve().parent/'output')
-    parser.add_argument('--refresh', action='store_true', help='Tạo lại Excel từ TSV/CSV (ghi đè .xlsx cùng tên).')
-    args = parser.parse_args()
-    root = args.root.resolve()
-    if not root.is_dir():
-        print(f'Không tìm thấy thư mục: {root}')
-        return 1
-    start = time.perf_counter()
-    print(f'THƯ MỤC: {root}',flush=True)
-    totals = run(root, refresh=args.refresh)
-    print(f"\nHOÀN TẤT | {time.perf_counter()-start:.2f}s | "
-          f"Excel mới: {totals['converted']} | Bỏ qua: {totals['skipped']} | "
-          f"Tong: {totals['merged']} | Ô đỏ trong Tong: {totals['errors']} | Lỗi: {totals['failed']}")
-    return 1 if totals['failed'] else 0
-
-
-if __name__ == '__main__':
-    raise SystemExit(main())

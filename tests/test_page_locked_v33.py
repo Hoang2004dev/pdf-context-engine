@@ -5,12 +5,148 @@ from unittest.mock import patch
 import pymupdf
 from cli_engine import Runner, DEFAULT, RunError
 from page_locked import STATS_NAME, digest, extract_valid, table, verify_excel, merge_folder, merge_verified, output_files
+from scripts.local_ocr import Line, PageText
 from openpyxl import load_workbook
 
 def row(p, status='read'):
-    return dict(page=p,status=status,number='',date='',summary=f'Trang {p}' if status=='read' else '',author='',folio='',notes='',codes='')
+    return dict(page=p,status=status,number='',date='',summary=f'Trang {p}' if status=='read' else '',author='',folio='',codes='')
+
+
+def workbook_rows(path):
+    workbook = load_workbook(path, read_only=True)
+    try:
+        return list(workbook.active.iter_rows(min_row=5, max_col=8, values_only=True))
+    finally:
+        workbook.close()
 
 class PageLock(unittest.TestCase):
+    def test_crops_verify_only_candidate_names_and_keep_source_ids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / 'input'
+            source.mkdir()
+            pdf = source / 'crops.pdf'
+            with pymupdf.open() as doc:
+                for p in range(1, 6):
+                    page = doc.new_page(width=250, height=350)
+                    if p != 5:
+                        page.insert_text((40, 40), f'Summary {p}')
+                doc.save(pdf)
+
+            runs = []
+            output = root / 'output'
+            runner = Runner({**DEFAULT, 'source': 'crops', 'provider': 'codex',
+                             'route': 'van-ban-di', 'input_root': str(source),
+                             'output_root': str(output), 'merge': False}, base=root/'state')
+
+            def fake(tag, images, prompt, schema, validator):
+                runs.append(tag)
+                if 'ảnh ghép' in tag:
+                    self.assertEqual(len(images), 2)
+                    self.assertNotIn('Thân bài:', prompt)
+                    items = [{**row(p), 'folio': f'0{p}', 'followup': followup}
+                             for p, followup in [(4, 'full'), (3, 'names'), (2, 'names'), (1, 'none')]]
+                elif 'Vision bổ sung tên' in tag:
+                    self.assertEqual(len(images), 2)
+                    self.assertIn('"2":"Trang 2"', prompt)
+                    self.assertIn('Thiếu tiêu đề:', prompt)
+                    self.assertNotIn('Nguyen from OCR', prompt)
+                    return validator({'rows': [{**row(4), 'summary': 'Đọc lại toàn trang'}],
+                                      'names': [{'page': 2, 'addition': 'đối với Nguyễn Văn A',
+                                                 'needs_full': False}]})
+                else:
+                    self.fail(tag)
+                return validator({'rows': items})
+
+            with patch('page_locked.CachedOCR') as engine, patch.object(runner, 'retry', side_effect=fake):
+                engine.return_value.read_pages.return_value = iter([
+                    (2, PageText((Line('họ tên Nguyen from OCR', .99, .2, .5),))),
+                    (3, PageText((Line('nội dung báo cáo chung', .99, .2, .5),))),
+                ])
+                runner.process(pdf)
+                engine.return_value.read_pages.assert_called_once_with(pdf, [2, 3], runner.stop)
+
+            self.assertEqual(len(runs), 2)
+            files = output_files(output, 'crops')
+            rows = workbook_rows(files.excel)
+            self.assertEqual([r[0] for r in rows], [1, 2, 3, 4, 5])
+            self.assertEqual([r[3] for r in rows], [
+                'Trang 1', 'Trang 2 đối với Nguyễn Văn A', 'Trang 3', 'Đọc lại toàn trang', None])
+            self.assertEqual(rows[1][5], '02')
+            self.assertEqual(json.loads(files.marker.read_text(encoding='utf-8'))['source_mode'], 'crops')
+
+    def test_crops_carry_budget_remainder_across_render_windows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / 'input'
+            source.mkdir()
+            pdf = source / 'crops.pdf'
+            with pymupdf.open() as doc:
+                for _ in range(6):
+                    doc.new_page()
+                doc.save(pdf)
+
+            def sheets(pdf, ids, folder, dpi, quality, profile, stop, *, body_spans):
+                for p in ids:
+                    path = root / f'{p}.jpg'
+                    path.write_bytes(b' ' * 10)
+                    yield ([p], path), set(), set()
+
+            batches = []
+
+            def reply(tag, images, prompt, schema, validator):
+                ids = [int(path.stem) for path in images]
+                batches.append(ids)
+                return validator({'rows': [{**row(p), 'followup': 'none'} for p in ids]})
+
+            runner = Runner({**DEFAULT, 'source': 'crops', 'provider': 'codex', 'batch_pages': 4,
+                             'route': 'van-ban-di', 'input_root': str(source),
+                             'output_root': str(root/'output'), 'merge': False}, base=root/'state')
+            with patch('page_locked.regions.render_sheets', side_effect=sheets), \
+                    patch('page_locked.CODEX_IMAGE_BUDGET', 30), patch.object(runner, 'retry', side_effect=reply):
+                runner.process(pdf)
+            self.assertEqual(batches, [[1, 2, 3], [4, 5, 6]])
+
+    def test_ocr_sends_text_only_and_preserves_unreadable_and_blank_pages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / 'input'
+            source.mkdir()
+            pdf = source / 'ocr.pdf'
+            with pymupdf.open() as doc:
+                for _ in range(3):
+                    doc.new_page()
+                doc.save(pdf)
+            out = root / 'output'
+            runner = Runner({**DEFAULT, 'source': 'ocr', 'provider': 'codex',
+                             'input_root': str(source), 'output_root': str(out),
+                             'route': 'van-ban-di', 'merge': False}, base=root/'state')
+            observations = {
+                1: PageText((Line('Báo cáo tình hình quý I', .99, .2, .12),)),
+                2: PageText((), blank=True),
+                3: PageText(()),
+            }
+
+            def read_pages(pdf, ids, stop):
+                return ((page, observations[page]) for page in ids)
+
+            def fake(tag, images, prompt, schema, validator):
+                self.assertEqual(images, [])
+                self.assertIn('Báo cáo tình hình quý I', prompt)
+                return validator({'rows': [{**row(1), 'summary': 'Báo cáo tình hình quý I',
+                                            'number': '123/BC-UBND'}]})
+
+            with patch('page_locked.CachedOCR') as ocr, patch.object(runner, 'retry', side_effect=fake) as request:
+                ocr.return_value.read_pages.side_effect = read_pages
+                runner.process(pdf)
+                request.assert_called_once()
+            files = output_files(out, 'ocr')
+            rows = workbook_rows(files.excel)
+            self.assertEqual([cells[3] for cells in rows],
+                             ['Báo cáo tình hình quý I', None, '[không rõ]'])
+            self.assertEqual(rows[0][1], '[không rõ]')
+            self.assertEqual(json.loads(files.marker.read_text(encoding='utf-8'))['source_mode'], 'ocr')
+
     def test_duplicates_and_order(self):
         self.assertEqual(set(extract_valid({'rows':[row(4),row(2),row(2),row(1),row(99)]},{1,2,3,4},route='tu-phap')),{1,4})
     def test_blank_and_missing_slots(self):
@@ -66,7 +202,7 @@ class PageLock(unittest.TestCase):
                 self.assertEqual(r.process(pdf),target); self.assertEqual(len(calls),2)
             batch=root/'out'
             files=output_files(batch,'a')
-            self.assertEqual(target,batch/'tsv'/'a.tsv')
+            self.assertEqual(target,batch/'excel'/'a.xlsx')
             self.assertTrue((batch/'json'/'a.page-lock.json').is_file())
             self.assertEqual(files.excel,batch/'excel'/'a.xlsx')
             verify_excel(files.excel,table({i:row(i) for i in range(1,6)},5,'van-ban-di'))
@@ -77,7 +213,7 @@ class PageLock(unittest.TestCase):
             wb=load_workbook(files.excel); wb.active['A6']=9; wb.save(files.excel); wb.close()
             with self.assertRaises(ValueError): merge_folder(batch)
 
-    def test_review_notes_in_tsv_and_workbooks_for_both_routes(self):
+    def test_direct_excel_leaves_column_g_empty_for_both_routes(self):
         for route in ('tu-phap','van-ban-di'):
             with self.subTest(route=route), tempfile.TemporaryDirectory() as tmp:
                 root=Path(tmp); inp=root/'input'; inp.mkdir(); pdf=inp/'a.pdf'; out=root/'out'
@@ -86,44 +222,36 @@ class PageLock(unittest.TestCase):
                         doc.new_page(width=200,height=200)
                     doc.save(pdf)
                 r=Runner({**DEFAULT,'input_root':str(inp),'output_root':str(out),'route':route,'merge':False},base=root/'state')
-                uncertain='C (ngày) dễ nhầm do nét mờ.'
-                handwritten='Trang có nhiều chữ viết tay.'
                 codes='1,2' if route=='tu-phap' else ''
                 data=[
                     {**row(1,'unreadable'),'date':'[không rõ]'},
-                    {**row(2),'date':'12/08/2025','notes':uncertain},
-                    {**row(3),'notes':handwritten,'codes':codes},
+                    {**row(2),'date':'12/08/2025'},
+                    {**row(3),'codes':codes},
                     row(4,'blank'),
                     row(5),
                 ]
 
                 def fake(tag,images,prompt,schema,validator):
-                    self.assertIn('notes',schema['properties']['rows']['items']['required'])
-                    self.assertIn('notes=G',prompt)
-                    self.assertIn('nhiều chữ viết tay',r.vision_prompt(prompt))
-                    self.assertNotIn('G Ghi chú ngắn gọn cho người soát',prompt)
+                    fields=schema['properties']['rows']['items']['required']
+                    self.assertTrue({'notes','document_type','review_level'}.isdisjoint(fields))
+                    self.assertNotIn('notes',r.vision_prompt(prompt))
                     return validator({'rows':data[::-1]})
 
                 with patch.object(r,'retry',side_effect=fake) as retry:
-                    tsv=r.process(pdf)
-                    self.assertEqual(r.process(pdf),tsv)
+                    excel=r.process(pdf)
+                    self.assertEqual(r.process(pdf),excel)
                     retry.assert_called_once()
-                expected=['ngày không rõ','ngày mờ','nhiều chữ viết tay','','']
-                tsv_rows=[line.split('\t') for line in tsv.read_text(encoding='utf-8').splitlines()[1:]]
-                self.assertEqual([cells[6] for cells in tsv_rows],expected)
-                self.assertEqual(tsv_rows[0][2],'[không rõ]')
-                self.assertEqual(tsv_rows[1][2],'12/08/2025')
-                self.assertEqual(tsv_rows[2][7],codes)
                 files=output_files(out,'a')
-                self.assertEqual(json.loads(files.marker.read_text(encoding='utf-8'))['review_pages'],[1,2,3])
+                meta=json.loads(files.marker.read_text(encoding='utf-8'))
+                self.assertTrue({'review_pages','tsv_sha256'}.isdisjoint(meta))
+                self.assertEqual({p for p in out.rglob('*') if p.is_file()}, {files.excel,files.marker})
                 self.assertEqual(merge_folder(out)[0],1)
                 for path in (files.excel,out/'Tong.xlsx'):
-                    wb=load_workbook(path,read_only=True)
-                    try:
-                        self.assertEqual([wb.active[f'G{i}'].value for i in range(5,10)],
-                                         [note or None for note in expected])
-                    finally:
-                        wb.close()
+                    rows=workbook_rows(path)
+                    self.assertEqual([cells[6] for cells in rows],[None]*5)
+                    self.assertEqual(rows[0][2],'[không rõ]')
+                    self.assertEqual(rows[1][2],'12/08/2025')
+                    self.assertEqual(rows[2][7],codes or None)
 
     def test_skip_legacy_excel_after_prompt_change(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -133,18 +261,24 @@ class PageLock(unittest.TestCase):
             config={**DEFAULT,'provider':'codex','input_root':str(inp),'output_root':str(root/'out'),'merge':False}
             r=Runner(config,base=root/'state')
             with patch.object(r,'retry',side_effect=['tu-phap',{1:row(1)}]):
-                target=r.process(pdf)
+                r.process(pdf)
 
             batch=root/'out'
             legacy=output_files(batch,'a',flat=True)
             for source,dest in zip(output_files(batch,'a'),legacy):
                 source.rename(dest)
-            target,excel,marker=legacy
-            wb=load_workbook(excel); wb.active['F5'].value=None; wb.save(excel); wb.close()
+            excel,marker=legacy
+            wb=load_workbook(excel)
+            wb.active['F5']=None
+            wb.active['G5']='ảnh mờ'
+            wb.save(excel)
+            wb.close()
             meta=json.loads(marker.read_text(encoding='utf-8'))
             for key in ('route','author','excel_folio_ranges'):
                 del meta[key]
             meta['xlsx_sha256']=digest(excel)
+            meta['version']='page-lock-v1'
+            meta['tsv_sha256']='0'*64
             marker.write_text(json.dumps(meta),encoding='utf-8')
 
             read_text=Path.read_text
@@ -153,10 +287,12 @@ class PageLock(unittest.TestCase):
                 return content+'\nQuy tắc cập nhật.' if path.name=='tu_phap.txt' else content
             r=Runner(config,base=root/'state')
             with patch.object(Path,'read_text',revised_prompt), patch.object(r,'retry') as retry:
-                self.assertEqual(r.process(pdf),target)
+                self.assertEqual(r.process(pdf),excel)
                 retry.assert_not_called()
             self.assertEqual(digest(excel),meta['xlsx_sha256'])
-            self.assertEqual(merge_folder(target.parent)[0],1)
+            self.assertEqual(merge_folder(excel.parent)[0],1)
+            self.assertEqual(workbook_rows(excel)[0][6],'ảnh mờ')
+            self.assertIsNone(workbook_rows(batch/'Tong.xlsx')[0][6])
 
     def test_batch_stats_update_after_each_file(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -172,7 +308,7 @@ class PageLock(unittest.TestCase):
             with patch('cli_engine.executable'), patch.object(r,'retry',side_effect=responses) as retry:
                 r.run([first])
                 self.assertEqual(report.read_text(encoding='utf-8'),'1-10: 2\n1 file, 2 dòng\n')
-                output_files(out/batch,'1-9').tsv.write_text('bản dở dang',encoding='utf-8')
+                output_files(out/batch,'1-9').excel.write_text('bản dở dang',encoding='utf-8')
                 r.run([second])
                 expected='1-2: 1\n1-10: 2\n2 file, 3 dòng\n'
                 self.assertEqual(report.read_text(encoding='utf-8'),expected)
@@ -220,14 +356,15 @@ class PageLock(unittest.TestCase):
                 doc.save(pdf)
             original=digest(pdf); out=root/'out'
             r=Runner({**DEFAULT,'input_root':str(inp),'output_root':str(out),'route':'van-ban-di','merge':False},base=root/'state')
-            first={**row(1),'summary':'Quyết định về việc khen thưởng Nguyen Van An'}
+            first={**row(1),'summary':'Quyết định khen thưởng Nguyen Van An'}
             second=row(2,'blank')
 
             def fake(tag,images,prompt,schema,validator):
                 self.assertEqual(set(schema['properties']['rows']['items']['properties']),
-                                 set(first)|{'document_type','review_level'})
+                                 set(first)-{'codes'})
                 self.assertNotIn('name_boxes',prompt)
-                return validator({'rows':[first,second]})
+                return validator({'rows':[{key: value for key, value in item.items() if key != 'codes'}
+                                          for item in (first,second)]})
 
             with patch.object(r,'retry',side_effect=fake) as retry:
                 r.process(pdf)
@@ -244,9 +381,19 @@ class PageLock(unittest.TestCase):
             self.assertNotIn('source_pdf_sha256',meta)
             checkpoint=r.base/'page_locked_v33'/original/meta['signature']/'000001.json'
             checkpoint_row=json.loads(checkpoint.read_text(encoding='utf-8'))
-            self.assertRegex(checkpoint_row.pop('image_sha256'),r'^[0-9a-f]{64}$')
             self.assertEqual(checkpoint_row,first)
             self.assertEqual(merge_folder(out)[0],1)
+
+            lower_dpi_output = root / 'out_150'
+            lower_dpi_runner = Runner({**r.c, 'dpi': 150, 'output_root': str(lower_dpi_output)}, base=r.base)
+            with patch.object(lower_dpi_runner, 'retry', side_effect=fake) as retry:
+                lower_dpi_runner.process(pdf)
+                retry.assert_called_once()
+                self.assertTrue(all('_150_' in path.name for path in retry.call_args.args[1]))
+            lower_dpi_files = output_files(lower_dpi_output, 'a')
+            lower_dpi_meta = json.loads(lower_dpi_files.marker.read_text(encoding='utf-8'))
+            self.assertNotEqual(lower_dpi_meta['signature'], meta['signature'])
+            verify_excel(files.excel,table({1:first,2:second},2,'van-ban-di'))
 
     def test_completed_legacy_marker_uses_saved_source_checksum(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -261,8 +408,7 @@ class PageLock(unittest.TestCase):
             marker=output_files(out,'a').marker
             meta=json.loads(marker.read_text(encoding='utf-8'))
             checkpoint=r.base/'page_locked_v33'/meta['source_sha256']/meta['signature']/'000001.json'
-            legacy_row={k:v for k,v in item.items() if k!='notes'}
-            checkpoint.write_text(json.dumps({**legacy_row,'name_regions':[]}),encoding='utf-8')
+            checkpoint.write_text(json.dumps({**item,'notes':'ghi chú cũ','name_regions':[]}),encoding='utf-8')
             with pymupdf.open(pdf) as doc:
                 doc.set_metadata({'title':'PDF đã xử lý bằng phiên bản trước'})
                 doc.saveIncr()
@@ -287,4 +433,7 @@ class PageLock(unittest.TestCase):
             with patch.object(r,'retry',side_effect=fake),patch.object(r,'recover',side_effect=fake):
                 with self.assertRaises(RunError): r.process(pdf)
             self.assertFalse((root/'out'/'excel'/'b.xlsx').exists()); partial=next((root/'state'/'partial_v33').rglob('excel/*.xlsx'))
-            verify_excel(partial,table({1:{**first,'notes':'nhiều chữ viết tay'},3:row(3)},3,'van-ban-di'))
+            verify_excel(partial,table({1:first,3:row(3)},3,'van-ban-di'))
+            metadata=next(partial.parent.parent.glob('json/*.json'))
+            self.assertEqual(json.loads(metadata.read_text(encoding='utf-8'))['missing'],[2])
+            self.assertEqual({p for p in (root/'state'/'partial_v33').rglob('*') if p.is_file()}, {partial,metadata})

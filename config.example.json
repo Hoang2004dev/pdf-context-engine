@@ -1,5 +1,6 @@
 {
   "provider": "antigravity",
+  "source": "crops",
   "agy_cli": "agy",
   "agy_model": "",
   "cli": "codex",

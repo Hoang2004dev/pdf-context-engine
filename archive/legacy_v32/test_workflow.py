@@ -1,10 +1,8 @@
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 import pymupdf
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-import pdf_engine as e
+from archive.legacy_v32 import pdf_engine as e
 
 class WorkflowTests(unittest.TestCase):
     def setUp(self):
@@ -91,5 +89,14 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(len(partial['tasks']),2)
             for t in partial['tasks']:self.worker(t)
         self.assertEqual(self.advance(workers=2)['tasks'][0]['start'],161)
+
+    def test_parser_fast_defaults_and_quality_override(self):
+        parser = e.make_parser()
+        p = parser.parse_args(['prepare', 'input/a.pdf', '--pages', '1'])
+        self.assertEqual((p.dpi, p.quality), (150, 85))
+        p = parser.parse_args(['crop', 'input/a.pdf', '--region', 'header', '--pages', '1'])
+        self.assertEqual((p.dpi, p.quality), (280, 92))
+        p = parser.parse_args(['advance', 'input/a.pdf', '--type', 'tu-phap'])
+        self.assertEqual((p.workers, p.type), (8, 'tu-phap'))
 
 if __name__=='__main__':unittest.main()

@@ -52,15 +52,5 @@ class FastImageTests(unittest.TestCase):
             self.assertEqual(JpegImagePlugin.get_sampling(im), 0)
             self.assertTrue(0 < im.width < 612 / 72 * 280)
 
-    def test_parser_fast_defaults_and_quality_override(self):
-        parser = engine.make_parser()
-        p = parser.parse_args(['prepare', 'input/a.pdf', '--pages', '1'])
-        self.assertEqual((p.dpi, p.quality), (150, 85))
-        p = parser.parse_args(['crop', 'input/a.pdf', '--region', 'header', '--pages', '1'])
-        self.assertEqual((p.dpi, p.quality), (280, 92))
-        p = parser.parse_args(['advance', 'input/a.pdf', '--type', 'tu-phap'])
-        self.assertEqual((p.workers, p.type), (8, 'tu-phap'))
-
-
 if __name__ == '__main__':
     unittest.main()

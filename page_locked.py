@@ -6,12 +6,16 @@ from pathlib import Path, PureWindowsPath
 from typing import NamedTuple
 from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from review_report import FIELD_NAMES, LEVELS, assess_review, short_notes
-from scripts import antigravity, pdf_engine as pe
-from tsv_to_excel import FOLIO_UNKNOWN_COLOR, KEYWORD, convert, format_folio_rows, norm
+from openpyxl.utils import get_column_letter
+from excel_output import (FOLIO_UNKNOWN_COLOR, KEYWORD, combine, doc_number_anomalies,
+                          empty_highlight_columns, format_folio_rows, has_error_fill,
+                          non_consecutive_folio_rows, norm, sort_key, write_excel)
+from scripts import antigravity, pdf_engine as pe, vision_regions as regions
+from scripts.local_ocr import BATCH_CHARACTERS, CachedOCR, OCR_RULES, contains_document_number, evidence
 
 FIELDS=('number','date','summary','author','folio','codes')
-VERSION='page-lock-v1'
+CHECKPOINT_VERSION='page-lock-v1'
+PUBLICATION_VERSION='page-lock-v2'
 MARKER_SUFFIX='.page-lock.json'
 STATS_NAME='Thong_ke.txt'
 PAGE_ID_MARGIN=52
@@ -20,16 +24,14 @@ CODEX_IMAGE_BUDGET=6_000_000
 
 
 class OutputFiles(NamedTuple):
-    tsv: Path
     excel: Path
     marker: Path
 
 
 def output_files(folder,stem,*,flat=False):
     folder=Path(folder)
-    tsv_dir,excel_dir,json_dir=(folder,folder,folder) if flat else (
-        folder/'tsv',folder/'excel',folder/'json')
-    return OutputFiles(tsv_dir/f'{stem}.tsv',excel_dir/f'{stem}.xlsx',json_dir/f'{stem}{MARKER_SUFFIX}')
+    excel_dir,json_dir=(folder,folder) if flat else (folder/'excel',folder/'json')
+    return OutputFiles(excel_dir/f'{stem}.xlsx',json_dir/f'{stem}{MARKER_SUFFIX}')
 
 def digest(path):
     with Path(path).open('rb') as f:
@@ -37,41 +39,38 @@ def digest(path):
         for block in iter(lambda:f.read(1024*1024),b''): h.update(block)
         return h.hexdigest()
 
+def page_spec(ids):
+    """Format a nonempty, increasing list of IDs without filling gaps."""
+    ranges = []
+    start = end = ids[0]
+    for page in ids[1:]:
+        if page != end + 1:
+            ranges.append(str(start) if start == end else f'{start}-{end}')
+            start = page
+        end = page
+    ranges.append(str(start) if start == end else f'{start}-{end}')
+    return ','.join(ranges)
+
+
 def extract_valid(payload, expected, *, route, from_checkpoint=False):
     """Discard ambiguous duplicate IDs, never assign by array position."""
     rows=payload.get('rows') if isinstance(payload,dict) else None
     if not isinstance(rows,list): raise ValueError('Thiếu rows')
     counts=Counter(r['page'] for r in rows if isinstance(r,dict) and type(r.get('page')) is int)
     source_fields=FIELDS if route=='tu-phap' else FIELDS[:-1]
+    fields=FIELDS if from_checkpoint else source_fields
     valid={}
     for r in rows:
         if not isinstance(r,dict): continue
         p=r.get('page')
         if type(p) is not int or p not in expected or counts[p]!=1: continue
         if r.get('status') not in ('read','blank','unreadable'): continue
-        if any(not isinstance(r.get(k),str) for k in FIELDS): continue
-        notes=r.get('notes','' if from_checkpoint else None)
-        if not isinstance(notes,str): continue
-        if r['status']=='blank' and (notes.strip() or any(r[k].strip() for k in FIELDS)): continue
-        if r['status']=='read' and not any(r[k].strip() for k in FIELDS): continue
-        if r['status']=='unreadable' and not any(KEYWORD in norm(r[k]) for k in FIELDS): continue
-        if not from_checkpoint:
-            conditions=short_notes(notes)
-            if not conditions:
-                conditions=[f'{FIELD_NAMES[k]} không rõ' for k in source_fields if KEYWORD in norm(r[k])]
-            notes=' / '.join(conditions)
-        item={**{k:r[k] for k in ('page','status',*FIELDS)},'notes':notes}
-        if r['status']!='blank':
-            if r.get('review_level') in LEVELS:
-                item['review_level']=r['review_level']
-            if isinstance(r.get('document_type'),str):
-                item['document_type']=r['document_type']
-            detail=r.get('review_detail')
-            if from_checkpoint and isinstance(detail,str) and detail.strip():
-                item['review_detail']=detail
-            image=r.get('image_sha256')
-            if from_checkpoint and isinstance(image,str) and re.fullmatch(r'[0-9a-f]{64}',image):
-                item['image_sha256']=image
+        if any(not isinstance(r.get(k),str) for k in fields): continue
+        if r['status']=='blank' and any(r[k].strip() for k in fields): continue
+        if r['status']=='read' and not any(r[k].strip() for k in fields): continue
+        if r['status']=='unreadable' and not any(KEYWORD in norm(r[k]) for k in fields): continue
+        item={k:r[k] for k in ('page','status',*fields)}
+        item.setdefault('codes','')
         valid[p]=item
     return valid
 
@@ -82,58 +81,112 @@ def table(slots,n,route):
         if r is None:
             vals=[KEYWORD]*5+['', KEYWORD]
         else:
-            vals=[' '.join(r[k].splitlines()).replace('\t',' ').strip()
-                  for k in (*FIELDS[:5],'notes','codes')]
+            number,date,summary,author,folio,codes=(
+                ' '.join(r[k].splitlines()).replace('\t',' ').strip() for k in FIELDS)
+            vals=[number,date,summary,author,folio,'',codes]
         if route!='tu-phap':
             vals[-1]=''
         out.append([str(p),*vals])
     return out
 
-def verify_excel(path,rows,*,folio_ranges=True):
+def blank_excel_rows(slots):
+    """Return 1-based Excel row numbers (data starts at row 5) for blank pages."""
+    return frozenset(p + 4 for p, slot in slots.items() if slot.get('status') == 'blank')
+
+
+def verify_excel(path, rows=None, *, pages=None, folio_ranges=True, legacy=False,
+                 route=None, blank_rows=None, check_empty_fills=False):
     from openpyxl import load_workbook
-    if folio_ranges:
-        rows=format_folio_rows(rows)
+    if rows is not None:
+        pages=len(rows)
+        if folio_ranges:
+            rows=format_folio_rows(rows)
+    expected_empty_cols = empty_highlight_columns(route)
+    skip_rows = blank_rows or ()
+    folio_checks = []
+    doc_checks = []
     wb=load_workbook(path,read_only=True,data_only=False)
     try:
         if len(wb.worksheets)!=1: raise ValueError('Excel phải có đúng một sheet')
         ws=wb.active
-        if ws.max_row!=len(rows)+4: raise ValueError('Sai số dòng Excel')
-        for p,(cells,expected) in enumerate(zip(ws.iter_rows(min_row=5,max_col=8),rows),1):
+        if ws.max_row!=pages+4: raise ValueError('Sai số dòng Excel')
+        if not legacy and ws.max_column!=8: raise ValueError('Sai số cột Excel')
+        for p,cells in enumerate(ws.iter_rows(min_row=5,max_col=8),1):
             actual=tuple(cell.value for cell in cells)
             if type(actual[0]) is not int or actual[0]!=p: raise ValueError(f'STT sai trang {p}')
-            if tuple('' if x is None else str(x) for x in actual)!=tuple(expected): raise ValueError(f'Excel lệch dữ liệu trang {p}')
-            if folio_ranges and KEYWORD in norm(expected[5]):
+            if legacy:
+                actual=(*actual[:6],None,actual[7])
+            if rows is not None and tuple('' if x is None else str(x) for x in (*actual[:6], actual[7]))!=tuple((*rows[p-1][:6], rows[p-1][7])):
+                raise ValueError(f'Excel lệch dữ liệu trang {p}')
+            if folio_ranges and KEYWORD in norm(actual[5]):
                 color=cells[5].font.color
                 if color is None or color.type!='rgb' or color.rgb!=FOLIO_UNKNOWN_COLOR:
                     raise ValueError(f'Sai màu chữ cột số tờ tại trang {p}')
+            row_num = p + 4
+            if not legacy:
+                doc_checks.append((row_num, actual[1], actual[6], has_error_fill(cells[1])))
+            if check_empty_fills and not legacy:
+                folio_checks.append((row_num, actual[5], has_error_fill(cells[5])))
+                if row_num not in skip_rows:
+                    for col in expected_empty_cols:
+                        val = actual[col - 1]
+                        if (val is None or (isinstance(val, str) and not val.strip())) and not has_error_fill(cells[col - 1]):
+                            raise ValueError(f'Ô trống chưa tô đỏ tại trang {p}, cột {get_column_letter(col)}')
+        if not legacy and doc_checks:
+            expected_notes, bad_doc_rows = doc_number_anomalies(
+                ((r, b_val) for r, b_val, _, _ in doc_checks),
+                route=route,
+                blank_rows=skip_rows,
+            )
+            for row_num, _, g_val, b_is_red in doc_checks:
+                expected_g = expected_notes.get(row_num, '')
+                actual_g = '' if g_val is None else str(g_val)
+                if actual_g != expected_g:
+                    raise ValueError(
+                        f'Cột G có dữ liệu không hợp lệ tại trang {row_num - 4}'
+                        if not expected_g
+                        else f'Cột G thiếu hoặc sai ghi chú số ký hiệu tại trang {row_num - 4}'
+                    )
+                if check_empty_fills and row_num in bad_doc_rows and not b_is_red:
+                    raise ValueError(f'Số ký hiệu bất thường chưa tô đỏ tại trang {row_num - 4}, cột B')
+        if check_empty_fills and not legacy and folio_checks:
+            bad_folio_rows = non_consecutive_folio_rows(
+                ((r, val) for r, val, _ in folio_checks),
+                blank_rows=skip_rows,
+            )
+            for row_num, _, is_red in folio_checks:
+                if row_num in bad_folio_rows and not is_red:
+                    raise ValueError(f'Số tờ không liên tiếp chưa tô đỏ tại trang {row_num - 4}, cột F')
     finally: wb.close()
 
 def process(runner,pdf):
-    from cli_engine import MAX_BATCH_PAGES, RunError, Paused, ROUTE_SCHEMA, obj_schema, selected_model
+    from cli_engine import (CODEX_EXTRACTION_INSTRUCTIONS, MAX_BATCH_PAGES, Paused, ROUTE_SCHEMA,
+                            RunError, obj_schema, selected_model)
     r=runner; c=r.c; pdf=Path(pdf).resolve(); r.active_pdf=pdf
     provider=c['provider']; model=selected_model(c)
+    use_ocr = c['source'] == 'ocr'
+    use_crops = c['source'] == 'crops'
     r.read_rules()
-    if not pdf.is_file(): raise RunError(f'Không tìm thấy file: {pdf}')
+    pdf=pe.canonical_path(pdf)
+    folder=pe.output_folder(pdf,Path(c['input_root']),Path(c['output_root']))
     live_hash=digest(pdf); n=pe.inspect_pdf(pdf)['pages']; r.file_progress=(0,n)
-    flat_target=pe.output_path(pdf,Path(c['input_root']),Path(c['output_root']))
-    files=output_files(flat_target.parent,flat_target.stem)
-    legacy=output_files(flat_target.parent,flat_target.stem,flat=True)
+    files=output_files(folder,pdf.stem)
+    legacy=output_files(folder,pdf.stem,flat=True)
     if not any(p.exists() for p in files):
         if legacy.marker.is_file():
             files=legacy
         elif any(p.exists() for p in legacy):
             raise RunError('Có đầu ra cấu trúc cũ thiếu xác minh; hãy lưu trữ trước khi xuất mới')
-    target,excel,marker=files
-    meta=json.loads(marker.read_text(encoding='utf-8')) if marker.exists() else None
+    excel,marker=files
+    meta=checked_publication_marker(files) if marker.exists() else None
 
     source=live_hash
     if meta is not None:
-        if not isinstance(meta,dict): raise RunError('Marker PDF không hợp lệ')
         if meta.get('provider',provider)!=provider or meta.get('fallback_pages'):
             raise RunError('PDF đã có bộ kết quả từ provider khác hoặc nhiều provider; chọn thư mục output riêng')
         # Older markers can store a separate checksum for verifying the current PDF.
         source=meta.get('source_sha256','')
-        if (meta.get('version')!=VERSION or meta.get('pages')!=n
+        if (meta.get('version') not in (CHECKPOINT_VERSION,PUBLICATION_VERSION) or meta.get('pages')!=n
                 or not isinstance(source,str) or not re.fullmatch(r'[0-9a-f]{64}',source)
                 or live_hash!=meta.get('source_pdf_sha256',source)):
             raise RunError('Marker cũ, không hợp lệ hoặc PDF đã thay đổi')
@@ -143,7 +196,12 @@ def process(runner,pdf):
     if provider=='antigravity' and meta is None:
         model_key=hashlib.sha256(model.encode('utf-8')).hexdigest()
         routefile=cache/f'route-antigravity-{model_key}.json'
-    if (target.exists() or excel.exists()) and not marker.exists() and not any(cache.glob('*/*.json')): raise RunError('Đầu ra cũ chưa có checkpoint Page Lock; chọn output mới')
+    if use_ocr or use_crops:
+        ocr = CachedOCR(r.base/'ocr_text_v1'/live_hash/str(c['dpi']),
+                        r.base/'ocr_models', c['dpi'])
+    if use_ocr:
+        routefile = routefile.with_stem(f'{routefile.stem}-ocr-{c["dpi"]}')
+    if excel.exists() and meta is None and not any(cache.glob('*/*.json')): raise RunError('Đầu ra cũ chưa có checkpoint Page Lock; chọn output mới')
     if route=='auto':
         if meta is not None and meta.get('route') in pe.ROUTES: route=meta['route']
         elif routefile.exists(): route=json.loads(routefile.read_text(encoding='utf-8'))['route']
@@ -151,13 +209,40 @@ def process(runner,pdf):
             def check(v):
                 if v.get('route') not in (*pe.ROUTES,'unknown'): raise ValueError('Route sai')
                 return v['route']
-            spec=','.join(map(str,sorted({1,max(1,n//2),n})))
-            route=r.retry(pdf.name+' / phân loại',pe.render_pages(pdf,cache/'render',spec,150,'full',85),'Phân loại ảnh: tu-phap cho hộ tịch, van-ban-di cho văn bản hành chính, unknown nếu không đủ căn cứ.',ROUTE_SCHEMA,check)
+            sample_ids = sorted({1, max(1, n // 2), n})
+            classification = 'route: tu-phap cho hồ sơ hộ tịch; van-ban-di cho văn bản hành chính; unknown nếu thiếu căn cứ.'
+            if use_ocr:
+                samples = {page: evidence(result, header_only=True)
+                           for page, result in ocr.read_pages(pdf, sample_ids, r.stop)}
+                if r.stop.is_set():
+                    raise Paused('Đã dừng an toàn')
+                classification += '\n' + json.dumps(samples, ensure_ascii=False)
+                sample_images = []
+            elif use_crops:
+                sheets = regions.render_sheets(pdf, sample_ids, cache/regions.VERSION, 150, 90,
+                                               'classification', r.stop)
+                sample_images = [sheet[1] for sheet, _, _ in sheets if sheet]
+                if r.stop.is_set():
+                    raise Paused('Đã dừng an toàn')
+            else:
+                sample_images = pe.render_pages(pdf, cache/'render', page_spec(sample_ids), 150, 'full', 85)
+            route = r.retry(pdf.name+' / phân loại', sample_images, classification, ROUTE_SCHEMA, check)
+            if route == 'unknown' and use_crops:
+                sample_images = pe.render_pages(pdf, cache/'render', page_spec(sample_ids), 150, 'full', 85)
+                route = r.recover(pdf.name+' / xác nhận loại hồ sơ', sample_images, classification, ROUTE_SCHEMA, check)
             if route=='unknown': raise RunError('Chưa xác định loại; chọn route thủ công')
             pe.atomic_json(routefile,{'route':route})
     business=(Path(__file__).parent/'prompts'/pe.ROUTES[route]).read_text(encoding='utf-8-sig')
-    settings=[VERSION,route,c['author'],business]
+    settings=[CHECKPOINT_VERSION,route,c['author'],business]
+    if route == 'van-ban-di':
+        settings.extend(('render-dpi', c['dpi']))
     if provider=='antigravity': settings.extend((provider,model))
+    else: settings.append(CODEX_EXTRACTION_INSTRUCTIONS)
+    if use_ocr:
+        settings.extend(('ocr-text-v1', OCR_RULES, provider, model, c['dpi']))
+    if use_crops:
+        settings.extend((regions.VERSION, regions.REGION_RULES, regions.NAME_RULES,
+                         r.read_rules(), provider, model, c['dpi'], c['quality']))
     signature=hashlib.sha256(json.dumps(settings,ensure_ascii=False).encode()).hexdigest()
     if meta is not None:
         saved_signature=meta.get('signature','')
@@ -204,39 +289,58 @@ def process(runner,pdf):
     if meta is not None:
         if len(slots)!=n: raise RunError('Checkpoint thiếu trang; không ghi đè')
         rows=table(slots,n,route)
-        tsv=target.read_bytes() if target.is_file() else b''
-        if tsv!=pe.rows_to_tsv_bytes(rows) or meta.get('tsv_sha256')!=hashlib.sha256(tsv).hexdigest():
-            raise RunError('TSV đã thay đổi')
-        verify_excel(excel,rows,folio_ranges=meta.get('excel_folio_ranges',False))
-        if meta.get('xlsx_sha256')!=digest(excel): raise RunError('Excel đã chỉnh sửa; không SKIP tự động')
-        r.record_review(pdf,flat_target.parent,assess_review(slots,route))
-        r.current_rows=n; r.completed+=1; r.skipped+=1; r.emit('file',(str(pdf),'DONE',n,n,'SKIP | Page-lock')); return target
+        verify_excel(excel,rows,folio_ranges=meta.get('excel_folio_ranges',False),
+                     legacy=meta['version']==CHECKPOINT_VERSION)
+        r.current_rows=n; r.completed+=1; r.skipped+=1; r.emit('file',(str(pdf),'DONE',n,n,'SKIP | Page-lock')); return excel
     # Allow recovery of interrupted publication only if existing files match exact slots.
-    if (target.exists() or excel.exists()) and len(slots)!=n: raise RunError('Có đầu ra cũ không chứng minh được ánh xạ; chọn output mới')
+    if excel.exists() and len(slots)!=n: raise RunError('Có đầu ra cũ không chứng minh được ánh xạ; chọn output mới')
+    source_fields = FIELDS if route == 'tu-phap' else FIELDS[:-1]
     page_schema=obj_schema({
         'page':{'type':'integer'},
         'status':{'type':'string','enum':['read','blank','unreadable']},
-        **{k:{'type':'string'} for k in (*FIELDS,'notes','document_type')},
-        'review_level':{'type':'string','enum':list(LEVELS)},
+        **{k:{'type':'string'} for k in source_fields},
     })
     schema=obj_schema({'rows':{'type':'array','items':page_schema}})
-    # Keep existing checkpoint signatures. RUN_RULES supplies the shared notes prompt.
-    extraction='\n'.join(line for line in business.splitlines() if not line.startswith('G '))
+    crop_schema = obj_schema({'rows': {'type': 'array', 'items': obj_schema({
+        **page_schema['properties'],
+        'followup': {'type': 'string', 'enum': ['none', 'full', 'names']},
+    })}})
+    name_row = obj_schema({
+        'page': {'type': 'integer'},
+        'addition': {'type': 'string'},
+        'needs_full': {'type': 'boolean'},
+    })
+    names_schema = obj_schema({'rows': {'type': 'array', 'items': name_row}})
+    supplement_schema = obj_schema({**schema['properties'], 'names': names_schema['properties']['rows']})
+    extraction = business.strip()
+    if route == 'van-ban-di':
+        crop_extraction = '\n'.join(
+            line for line in extraction.splitlines()
+            if not line.startswith(('Thân bài:', 'Thiếu tiêu đề:'))
+        )
+    else:
+        crop_extraction = extraction
+    columns = 'number=B, date=C, summary=D, author=E, folio=F'
+    if route == 'tu-phap':
+        columns += ', codes=H'
+    agy = provider == 'antigravity'
+    budget = antigravity.INLINE_IMAGE_BUDGET if agy else CODEX_IMAGE_BUDGET
+
+    def image_size(path):
+        return antigravity.inline_image_size(path) if agy else path.stat().st_size
+
     def tagged_images(ids):
-        images=pe.render_pages(pdf,cache/'render',','.join(map(str,ids)),c['dpi'],'full',c['quality'])
+        images=pe.render_pages(pdf,cache/'render',page_spec(ids),c['dpi'],'full',c['quality'])
         if len(images)!=len(ids): raise RunError('Render thiếu ảnh')
         # Add physical page ID in an external white margin, without covering source content.
         from PIL import Image,ImageDraw,ImageFont
-        tagged=[]; hashes={}
+        tagged=[]
         suffix='jpg' if provider=='codex' else 'png'
         for p,img in zip(ids,images):
             if not img.name.startswith(f'page_{p:04d}_'): raise RunError('Ảnh sai ID')
             out=cache/f'PDF_PAGE_{p:06}_{c["dpi"]}_{c["quality"]}.{suffix}'
-            with Image.open(img) as original:
-                # Fingerprint the source image before adding the unique page ID.
-                if min(low for low,_ in original.getextrema())<250:
-                    hashes[p]=digest(img)
-                if not out.exists():
+            if not out.exists():
+                with Image.open(img) as original:
                     try: font=ImageFont.load_default(size=28)
                     except TypeError: font=ImageFont.load_default()
                     canvas=Image.new('RGB',(max(original.width,MIN_TAGGED_WIDTH),original.height+PAGE_ID_MARGIN),'white'); canvas.paste(original,(0,PAGE_ID_MARGIN))
@@ -250,46 +354,176 @@ def process(runner,pdf):
                         canvas.save(b,format='PNG')
                     pe.atomic_write(out,b.getvalue())
             tagged.append(out)
-        return tagged,hashes
+        return tagged
 
     def batches(pages,step):
-        agy=provider=='antigravity'
-        budget=antigravity.INLINE_IMAGE_BUDGET if agy else CODEX_IMAGE_BUDGET
+        # Carry a partially filled request across render groups.
+        batch_ids, batch_images = [], []
+        used = 0
         for start in range(0,len(pages),step):
             if r.stop.is_set(): return
             ids=pages[start:start+step]
             try:
-                tagged,hashes=tagged_images(ids)
+                tagged=tagged_images(ids)
             except (OSError,ValueError,RunError) as exc:
                 r.log(f'{pdf.name} {ids}: lỗi tạo ảnh: {exc}')
                 continue
-            first=used=0
-            for i,path in enumerate(tagged):
-                size=antigravity.inline_image_size(path) if agy else path.stat().st_size
-                if i>first and used+size>budget:
-                    yield ids[first:i],tagged[first:i],hashes
-                    first=i
-                    used=0
-                used+=size
-            yield ids[first:],tagged[first:],hashes
+            for page, path in zip(ids, tagged):
+                size = image_size(path)
+                if batch_ids and used + size > budget:
+                    yield batch_ids, batch_images
+                    batch_ids, batch_images = [], []
+                    used = 0
+                batch_ids.append(page)
+                batch_images.append(path)
+                used += size
+                if len(batch_ids) == step or used >= budget:
+                    yield batch_ids, batch_images
+                    batch_ids, batch_images = [], []
+                    used = 0
+        if batch_ids and not r.stop.is_set():
+            yield batch_ids, batch_images
 
-    def request(ids,tagged,hashes,recovery=False):
-        prompt=(f'{extraction}\nĐơn vị mặc định: {c["author"] or "không chỉ định"}.\n'
-                f'ID bắt buộc: {ids}. page lấy từ nhãn PDF PAGE. '
-                'number=B, date=C, summary=D, author=E, folio=F, notes=G, codes=H.')
-        call=r.recover if recovery else r.retry
-        found=call(f'{pdf.name} / page-lock {ids}',tagged,prompt,schema,
-                   lambda v:extract_valid(v,set(ids),route=route))
-        for p,item in found.items():
-            if p in hashes and item['status']!='blank':
-                item['image_sha256']=hashes[p]
+    def ocr_batches(pages, step):
+        texts, used = {}, 0
+        for page, result in ocr.read_pages(pdf, pages, r.stop):
+            data = evidence(result)
+            if not data:
+                row = dict.fromkeys(FIELDS, '')
+                row.update(page=page, status='blank')
+                if not result.blank:
+                    row.update(status='unreadable', summary=KEYWORD)
+                commit({page: row})
+                continue
+            size = len(data)
+            if texts and (len(texts) >= step or used + size > BATCH_CHARACTERS):
+                yield list(texts), texts
+                texts, used = {}, 0
+            texts[page] = data
+            used += size
+        if texts and not r.stop.is_set():
+            yield list(texts), texts
+
+    deferred = {}
+    queued = cache / 'vision_pending'
+
+    def defer(page, kind, row=None):
+        deferred[page] = {'followup': kind, 'row': row}
+        pe.atomic_json(queued / f'{page:06}.json', deferred[page])
+
+    def crop_batches(pages, step, profile, body_spans=None):
+        ids, images, used = [], [], 0
+        for start in range(0, len(pages), step):
+            for sheet, blanks, full in regions.render_sheets(
+                    pdf, pages[start:start+step], cache / regions.VERSION, c['dpi'],
+                    max(90, c['quality']), profile, r.stop, body_spans=body_spans):
+                if profile != 'body':
+                    for page in full:
+                        defer(page, 'full')
+                    if blanks:
+                        commit({page: {**dict.fromkeys(FIELDS, ''), 'page': page, 'status': 'blank'}
+                                for page in sorted(blanks)})
+                if not sheet:
+                    continue
+                sheet_ids, path = sheet
+                size = image_size(path)
+                if images and (used + size > budget or len(ids) + len(sheet_ids) > step):
+                    yield ids, images
+                    ids, images, used = [], [], 0
+                    if r.stop.is_set():
+                        return
+                ids.extend(sheet_ids)
+                images.append(path)
+                used += size
+                if len(ids) == step or used >= budget:
+                    yield ids, images
+                    ids, images, used = [], [], 0
+                    if r.stop.is_set():
+                        return
+        if ids and not r.stop.is_set():
+            yield ids, images
+
+    def record_prompt(ids, *, cropped=False):
+        rules = crop_extraction if cropped else extraction
+        source_id = 'ID OCR' if use_ocr else 'nhãn PDF PAGE'
+        author = f'\nĐơn vị mặc định: {c["author"]}.' if c['author'] else ''
+        return f'{rules}{author}\npage={source_id}; {columns}.\nID bắt buộc: {page_spec(ids)}.'
+
+    def request(ids, evidence_by_page, recovery=False, cropped=False):
+        prompt = record_prompt(ids, cropped=cropped)
+        expected = set(ids)
+        images = evidence_by_page
+        task_name = 'page-lock'
+        if cropped:
+            task_name = 'Vision ảnh ghép'
+            prompt += '\n' + regions.REGION_RULES
+        if use_ocr:
+            images = []
+            task_name = 'OCR văn bản'
+            prompt += '\nOCR theo ID:\n' + json.dumps(evidence_by_page, ensure_ascii=False, separators=(',', ':'))
+
+        def check(payload):
+            found = extract_valid(payload, expected, route=route)
+            if use_ocr:
+                # OCR yielded text for every requested ID. A blank claim cannot erase it.
+                found = {page: row for page, row in found.items() if row['status'] != 'blank'}
+            if cropped:
+                followups = {row['page']: row.get('followup') for row in payload['rows']
+                             if isinstance(row, dict) and type(row.get('page')) is int}
+                for page, item in found.items():
+                    kind = followups.get(page)
+                    if (kind not in ('none', 'names', 'full') or item['status'] != 'read'
+                            or not item['summary'].strip()):
+                        kind = 'full'
+                    if kind == 'names' and route != 'van-ban-di':
+                        kind = 'none'
+                    item['followup'] = kind
+            if not found:
+                raise ValueError('Không có ID trang hợp lệ trong lượt trích xuất')
+            return found
+
+        call = r.recover if recovery else r.guarded_request
+        found = call(f'{pdf.name} / {task_name} {ids}', images, prompt,
+                     crop_schema if cropped else schema, check)
+        if use_ocr:
+            for p,item in found.items():
+                number = item['number'].strip()
+                if number and KEYWORD not in norm(number) and not contains_document_number(evidence_by_page[p], number):
+                    item['number'] = KEYWORD
         return found
     def commit(found):
         for p,item in found.items():
             if p in slots: continue
+            kind = item.pop('followup', 'none')
+            if kind != 'none':
+                defer(p, kind, item)
+                continue
             pe.atomic_json(cache/f'{p:06}.json',item); slots[p]=item; r.pages+=1
+            if p in deferred:
+                deferred.pop(p)
+                (queued / f'{p:06}.json').unlink(missing_ok=True)
         update()
-    missing=[p for p in range(1,n+1) if p not in slots]; step=c['batch_pages']; pending=batches(missing,step)
+
+    if use_crops:
+        for p in range(1, n+1):
+            path = queued / f'{p:06}.json'
+            if p in slots or not path.is_file():
+                continue
+            try:
+                entry = json.loads(path.read_text(encoding='utf-8'))
+                if entry['followup'] == 'full':
+                    deferred[p] = entry
+                elif entry['followup'] == 'names':
+                    found = extract_valid({'rows': [entry['row']]}, {p}, route=route, from_checkpoint=True)
+                    if p in found:
+                        deferred[p] = {**entry, 'row': found[p]}
+            except (KeyError, OSError, TypeError, ValueError):
+                pass
+
+    batch_source = ocr_batches if use_ocr else batches
+    missing = [p for p in range(1,n+1) if p not in slots and p not in deferred]
+    step = c['batch_pages']
+    pending = crop_batches(missing, step, route) if use_crops else batch_source(missing, step)
     if slots and missing:
         r.log(f'{pdf.name} | checkpoint {len(slots)}/{n} trang | còn {len(missing)} trang')
     page_limit=MAX_BATCH_PAGES if provider=='codex' else step*c['workers']
@@ -304,14 +538,14 @@ def process(runner,pdf):
                 if next_batch is None:
                     next_batch=next(pending,None)
                 if next_batch is None: break
-                ids,images,_=next_batch
+                ids,images=next_batch
                 if in_flight+len(ids)>page_limit: break
                 if r.stop.is_set(): break
                 in_flight+=len(ids)
-                if provider=='codex':
+                if provider=='codex' and not use_ocr:
                     mb=sum(path.stat().st_size for path in images)/1_000_000
                     r.log(f'{pdf.name} | gửi trang {ids} | {mb:.2f} MB | {in_flight}/{page_limit} trang đang xử lý')
-                jobs[pool.submit(request,*next_batch)]=ids
+                jobs[pool.submit(request,*next_batch,cropped=use_crops)]=ids
                 next_batch=None
             if not jobs: break
             done,_=wait(jobs,return_when=FIRST_COMPLETED)
@@ -323,10 +557,104 @@ def process(runner,pdf):
                 except Exception as exc: r.log(f'{pdf.name} {ids}: {exc}')
     if pause is not None: raise pause
     if r.stop.is_set(): raise Paused('Đã dừng an toàn')
+
+    if use_crops and deferred:
+        names = sorted(p for p, entry in deferred.items() if entry['followup'] == 'names')
+        names_to_verify = dict.fromkeys(names, regions.BODY)
+        if names:
+            try:
+                for p, result in ocr.read_pages(pdf, names, r.stop):
+                    if spans := regions.name_regions(result):
+                        names_to_verify[p] = spans
+                    else:
+                        commit({p: deferred[p]['row']})
+                        names_to_verify.pop(p)
+            except Exception as exc:
+                r.log(f'{pdf.name} | OCR dò tên không sẵn sàng ({type(exc).__name__}); Vision sẽ đọc các thân bài còn lại')
+            r.log(f'{pdf.name} | dò tên trên {len(names)} trang | Vision đọc thêm {len(names_to_verify)} thân bài')
+        if r.stop.is_set():
+            raise Paused('Đã dừng an toàn')
+
+        full_ids = sorted(p for p, entry in deferred.items() if entry['followup'] == 'full')
+        planned_full = iter(batches(full_ids, step))
+        next_full = next(planned_full, None) if names_to_verify else None
+        paired_full = set()
+        for ids, images in crop_batches(sorted(names_to_verify), step, 'body', names_to_verify):
+            titles = {p: deferred[p]['row']['summary'] for p in ids}
+
+            def read_names(items):
+                items = [item for item in items if isinstance(item, dict)]
+                counts = Counter(item['page'] for item in items if type(item.get('page')) is int)
+                found = {}
+                for item in items:
+                    p = item.get('page')
+                    if type(p) is not int or p not in titles or counts[p] != 1:
+                        continue
+                    addition = item.get('addition')
+                    if not isinstance(addition, str) or type(item.get('needs_full')) is not bool:
+                        continue
+                    row = deferred[p]['row'].copy()
+                    if item['needs_full']:
+                        row['followup'] = 'full'
+                        found[p] = row
+                        continue
+                    if addition.strip():
+                        row['summary'] = row['summary'].rstrip(' .') + ' ' + ' '.join(addition.split())
+                    found[p] = row
+                return found
+
+            name_prompt = regions.NAME_RULES + '\nTiêu đề theo ID:\n' + json.dumps(
+                titles, ensure_ascii=False, separators=(',', ':')
+            )
+            prompt = name_prompt
+            attached = images
+            response_schema = names_schema
+            tag = f'{pdf.name} / Vision xác nhận tên {ids}'
+            full_pages = []
+            if next_full:
+                pages, paths = next_full
+                if len(ids) + len(pages) <= step and sum(map(image_size, images + paths)) <= budget:
+                    full_pages = pages
+                    paired_full.update(pages)
+                    attached = paths + images
+                    response_schema = supplement_schema
+                    tag = f'{pdf.name} / Vision bổ sung tên {ids}, toàn trang {pages}'
+                    prompt = ('Trả rows cho các ID toàn trang, names cho các ID thân bài.\n'
+                              + record_prompt(pages) + '\n\n' + name_prompt)
+                    next_full = next(planned_full, None)
+
+            def verify_supplement(payload):
+                if full_pages:
+                    found = extract_valid(payload, set(full_pages), route=route)
+                    found.update(read_names(payload['names']))
+                else:
+                    found = read_names(payload['rows'])
+                if not found:
+                    raise ValueError('Thiếu ID hợp lệ trong lượt bổ sung')
+                return found
+
+            try:
+                commit(r.guarded_request(tag, attached, prompt, response_schema, verify_supplement))
+            except Paused:
+                raise
+            except Exception as exc:
+                r.log(f'{pdf.name} {ids}: {exc}')
+
+        full = sorted(p for p, entry in deferred.items() if entry['followup'] == 'full' and p not in paired_full)
+        if full:
+            r.log(f'{pdf.name} | Vision đọc toàn trang bổ sung: {full}')
+        for batch in batches(full, step):
+            try:
+                commit(request(*batch))
+            except Paused:
+                raise
+            except Exception as exc:
+                r.log(f'{pdf.name} {batch[0]}: {exc}')
+
     # Only missing/duplicate/invalid slots are repaired, bounded by existing recovery budgets.
     missing=[p for p in range(1,n+1) if p not in slots]
     repair_step=min(c['repair_max_pages'],step)
-    for batch in batches(missing,repair_step):
+    for batch in batch_source(missing,repair_step):
         try: commit(request(*batch,recovery=True))
         except Paused: raise
         except Exception as exc: r.log(f'Phục hồi {batch[0]}: {exc}')
@@ -334,66 +662,68 @@ def process(runner,pdf):
     missing=[p for p in range(1,n+1) if p not in slots]
     if digest(pdf)!=source: raise RunError('PDF nguồn đã thay đổi trong lúc chạy')
     rows=table(slots,n,route)
-    review=assess_review(slots,route,missing)
+    blank_rows=blank_excel_rows(slots)
     if missing:
-        r.record_review(pdf,flat_target.parent,review)
         if c['partial_export']:
-            batch=flat_target.parent.relative_to(Path(c['output_root']))
-            partial=output_files(r.base/'partial_v33'/r.session/batch,flat_target.stem+'_CHUA_HOAN_THANH')
-            pe.atomic_write(partial.tsv,pe.rows_to_tsv_bytes(rows))
-            convert(partial.tsv,partial.excel,partial=True); verify_excel(partial.excel,rows)
-            info=partial.marker.with_name(f'{partial.tsv.stem}.json')
+            batch=folder.relative_to(Path(c['output_root']))
+            partial=output_files(r.base/'partial_v33'/r.session/batch,pdf.stem+'_CHUA_HOAN_THANH')
+            write_excel(rows,partial.excel,replace=True,partial=True,route=route,blank_rows=blank_rows)
+            verify_excel(partial.excel,rows,route=route,blank_rows=blank_rows,check_empty_fills=True)
+            info=partial.marker.with_name(f'{partial.excel.stem}.json')
             pe.atomic_json(info,{'status':'PARTIAL','pages':n,'missing':missing,'source_sha256':source})
-        raise RunError(f'Thiếu trang {missing}; giữ vị trí trong bản PARTIAL, không DONE')
-    payload=pe.rows_to_tsv_bytes(rows)
-    if target.exists() and target.read_bytes()!=payload: raise RunError('TSV cũ khác dữ liệu; không ghi đè')
-    if not target.exists(): pe.atomic_write(target,payload,overwrite=False)
+            raise RunError(f'Thiếu trang {missing}; đã lưu bản PARTIAL tại {partial.excel}')
+        raise RunError(f'Thiếu trang {missing}')
     folio_ranges=True
     if excel.exists():
         # A previous run may have stopped after exporting a workbook without ranges.
         try:
-            verify_excel(excel,rows)
+            verify_excel(excel,rows,route=route,blank_rows=blank_rows)
         except ValueError:
-            verify_excel(excel,rows,folio_ranges=False)
+            verify_excel(excel,rows,folio_ranges=False,route=route,blank_rows=blank_rows)
             folio_ranges=False
     else:
-        convert(target,excel)
-        verify_excel(excel,rows)
-    review_pages=list(review.pages) if review else []
-    meta={'version':VERSION,'source_sha256':source,'source_pdf':str(pdf),'signature':signature,'provider':provider,'model':model,'route':route,'author':c['author'],'pages':n,'tsv_sha256':digest(target),'xlsx_sha256':digest(excel),'excel_folio_ranges':folio_ranges,'review_pages':review_pages}
+        write_excel(rows,excel,route=route,blank_rows=blank_rows)
+        verify_excel(excel,rows,route=route,blank_rows=blank_rows,check_empty_fills=True)
+    meta={'version':PUBLICATION_VERSION,'source_sha256':source,'source_pdf':str(pdf),'signature':signature,'provider':provider,'model':model,'route':route,'author':c['author'],'pages':n,'xlsx_sha256':digest(excel),'excel_folio_ranges':folio_ranges}
+    if use_ocr or use_crops:
+        meta['source_mode'] = c['source']
     pe.atomic_json(marker,meta)
-    r.record_review(pdf,flat_target.parent,review)
-    r.completed+=1; r.current_rows=n; r.emit('file',(str(pdf),'DONE',n,n,'Page-lock verified')); r.log(f'DONE {pdf.name} | {n} trang = {n} dòng | xác minh Excel OK | cần kiểm tra nội dung: {review_pages}'); return target
+    r.completed+=1; r.current_rows=n; r.emit('file',(str(pdf),'DONE',n,n,'Page-lock verified')); r.log(f'DONE {pdf.name} | {n} trang = {n} dòng | xác minh Excel OK'); return excel
 
 
 def checked_publication_marker(files):
-    tsv,xlsx,marker=files
+    xlsx,marker=files
     meta=json.loads(marker.read_text(encoding='utf-8'))
-    if (not isinstance(meta,dict) or meta.get('version')!=VERSION or meta.get('status')=='PARTIAL'
-            or type(meta.get('pages')) is not int or meta['pages']<1 or not tsv.is_file() or not xlsx.is_file()
-            or digest(tsv)!=meta.get('tsv_sha256') or digest(xlsx)!=meta.get('xlsx_sha256')):
-        raise ValueError(f'Đầu ra chưa xác minh: {tsv.stem}')
+    if (not isinstance(meta,dict) or meta.get('version') not in (CHECKPOINT_VERSION,PUBLICATION_VERSION)
+            or meta.get('status')=='PARTIAL' or type(meta.get('pages')) is not int or meta['pages']<1
+            or not xlsx.is_file() or digest(xlsx)!=meta.get('xlsx_sha256')):
+        raise ValueError(f'Excel chưa xác minh hoặc đã chỉnh sửa: {xlsx.name}')
     return meta
 
 
+def verify_source(meta, xlsx, source_folder):
+    recorded_path=meta.get('source_pdf')
+    if not isinstance(recorded_path,str) or not recorded_path:
+        raise ValueError(f'Marker thiếu đường dẫn PDF nguồn: {xlsx.stem}')
+    source=Path(recorded_path)
+    if source_folder is not None:
+        windows_source=PureWindowsPath(recorded_path)
+        name=windows_source.name if windows_source.is_absolute() else source.name
+        source=Path(source_folder)/name
+        if source.resolve().parent!=Path(source_folder).resolve():
+            raise ValueError(f'PDF nguồn nằm ngoài thư mục input tương ứng: {xlsx.stem}')
+    if (source.suffix.lower()!='.pdf' or source.stem.casefold()!=xlsx.stem.casefold()
+            or not source.is_file() or digest(source)!=meta.get('source_pdf_sha256',meta.get('source_sha256'))):
+        raise ValueError(f'PDF nguồn đã thay đổi hoặc không còn: {xlsx.stem}')
+
+
 def verify_publication(files, *, source_folder=None):
-    from tsv_to_excel import read_rows
-    tsv,xlsx,_=files
     meta=checked_publication_marker(files)
-    source=Path(meta['source_pdf'])
-    if source_folder is not None and not source.is_file():
-        windows_source=PureWindowsPath(meta['source_pdf'])
-        basename=windows_source.name if windows_source.is_absolute() else source.name
-        candidate=Path(source_folder)/basename
-        if (candidate.stem.casefold()==tsv.stem.casefold() and candidate.suffix.lower()=='.pdf'
-                and candidate.resolve().is_relative_to(Path(source_folder).resolve())):
-            source=candidate
-    if not source.is_file() or digest(source)!=meta.get('source_pdf_sha256',meta['source_sha256']):
-        raise ValueError(f'PDF nguồn đã thay đổi hoặc không còn: {tsv.stem}')
-    rows=read_rows(tsv)
-    if len(rows)!=meta['pages']: raise ValueError(f'Sai số dòng: {tsv.stem}')
-    verify_excel(xlsx,rows,folio_ranges=meta.get('excel_folio_ranges',False))
-    return xlsx
+    verify_source(meta,files.excel,source_folder)
+    verify_excel(files.excel,pages=meta['pages'],folio_ranges=meta.get('excel_folio_ranges',False),
+                 legacy=meta['version']==CHECKPOINT_VERSION,
+                 route=meta.get('route'))
+    return files.excel
 
 
 def publications(folder):
@@ -406,16 +736,16 @@ def publications(folder):
     return result.values()
 
 
-def write_batch_stats(folder):
-    from tsv_to_excel import sort_key
+def write_batch_stats(folder, *, source_folder=None):
     folder=Path(folder)
     entries=[]
-    for files in sorted(publications(folder),key=lambda files:(sort_key(files.tsv),files.tsv.name.casefold())):
+    for files in sorted(publications(folder),key=lambda files:(sort_key(files.excel),files.excel.name.casefold())):
         try:
             meta=checked_publication_marker(files)
+            verify_source(meta,files.excel,source_folder)
         except (OSError,ValueError):
             continue
-        entries.append((files.tsv.stem,meta['pages']))
+        entries.append((files.excel.stem,meta['pages']))
     lines=[f'{stem}: {count}' for stem,count in entries]
     lines.append(f'{len(entries)} file, {sum(count for _,count in entries)} dòng')
     data=('\n'.join(lines)+'\n').encode('utf-8')
@@ -426,19 +756,21 @@ def write_batch_stats(folder):
 
 
 def merge_folder(folder, *, source_folder=None):
-    from tsv_to_excel import combine, sort_key
     files=[verify_publication(record,source_folder=source_folder) for record in publications(folder)]
     return combine(Path(folder),sorted(files,key=sort_key)) if files else (0,0)
 
 def merge_verified(root, *, input_root=None):
     root=Path(root); folders=set(); result={}
+    input_root=Path(input_root).resolve() if input_root is not None else None
     for marker in root.rglob(f'*{MARKER_SUFFIX}'):
         stem=marker.name.removesuffix(MARKER_SUFFIX)
-        if marker.parent!=root and marker.parent.name=='json' and not marker.with_name(f'{stem}.tsv').exists():
+        if marker.parent!=root and marker.parent.name=='json' and not marker.with_name(f'{stem}.xlsx').is_file():
             folders.add(marker.parent.parent)
         else:
             folders.add(marker.parent)
     for folder in sorted(folders):
-        source_folder=Path(input_root)/folder.relative_to(root) if input_root is not None else None
+        source_folder=input_root/folder.relative_to(root) if input_root is not None else None
+        if source_folder is not None and not source_folder.resolve().is_relative_to(input_root):
+            raise ValueError(f'Thư mục PDF nguồn nằm ngoài input: {source_folder}')
         result[str(folder)]=merge_folder(folder,source_folder=source_folder)
     return result

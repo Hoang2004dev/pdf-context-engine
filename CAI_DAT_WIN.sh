@@ -54,14 +54,14 @@ name = 'Codex_PDF_Context_Engine_V3.3_Windows'
 root = Path.cwd()
 release = root / 'release'
 files = (
-    'AGENTS.md', 'README.md', 'RUN_RULES.md', 'requirements.txt', 'config.example.json',
+    'AGENTS.md', 'README.md', 'RUN_RULES.md', 'requirements.txt', 'requirements-ocr.txt', 'config.example.json',
     'RUN_CLI.bat', 'START_CODEX.bat', 'CAI_DAT_WIN.sh', 'MAU.xlsx',
-    'app.py', 'cli_engine.py', 'page_locked.py', 'review_report.py', 'tsv_to_excel.py',
+    'app.py', 'cli_engine.py', 'page_locked.py', 'excel_output.py',
     'prompts/tu_phap.txt', 'prompts/van_ban_di.txt',
-    'scripts/antigravity.py', 'scripts/cpu_image.py', 'scripts/pdf_engine.py',
+    'scripts/antigravity.py', 'scripts/cpu_image.py', 'scripts/local_ocr.py', 'scripts/pdf_engine.py',
+    'scripts/vision_regions.py',
     'tests/test_cpu_only.py', 'tests/test_excel_pipeline.py', 'tests/test_fast_image_pipeline.py',
-    'tests/test_antigravity.py', 'tests/test_page_locked_v33.py', 'tests/test_review_report.py',
-    'tests/test_workflow.py',
+    'tests/test_antigravity.py', 'tests/test_page_locked_v33.py',
 )
 for relative in files:
     source = root / relative

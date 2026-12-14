@@ -3,7 +3,7 @@ import json, os, queue, subprocess, sys, threading, time
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
-from cli_engine import ROOT, STATE, DEFAULT, PROVIDERS, TOKEN_KEYS, Runner, config_load, validate, check_connection, model_candidates, models_catalog, load_json, excel_run, run_lock, configure_utf8, scan_paths
+from cli_engine import ROOT, STATE, DEFAULT, PROVIDERS, SOURCES, TOKEN_KEYS, Runner, config_load, validate, check_connection, model_candidates, models_catalog, load_json, excel_run, run_lock, configure_utf8, scan_paths
 from scripts.pdf_engine import atomic_json, stage_pdf
 
 class App(tk.Tk):
@@ -22,7 +22,7 @@ class App(tk.Tk):
         self.nb=ttk.Notebook(outer); self.nb.pack(fill='both',expand=True); self.main=ttk.Frame(self.nb,padding=10); self.settings=ttk.Frame(self.nb,padding=12); self.logtab=ttk.Frame(self.nb,padding=8); self.history=ttk.Frame(self.nb,padding=8)
         for f,title in [(self.main,'Hàng đợi'),(self.settings,'Cấu hình / Model'),(self.logtab,'Log realtime'),(self.history,'Thống kê token')]: self.nb.add(f,text=title)
         bar=ttk.Frame(self.main); bar.pack(fill='x',pady=(0,8)); self.buttons=[]
-        for title,fn in [('Thêm PDF',self.add_files),('Thêm thư mục',self.add_dir),('Quét input',self.scan),('Xóa khỏi hàng đợi',self.remove),('Mở output',self.open_output),('Gộp Excel',self.excel),('File cần kiểm tra',lambda:self.open_path(STATE/'review_queue.txt'))]:
+        for title,fn in [('Thêm PDF',self.add_files),('Thêm thư mục',self.add_dir),('Quét input',self.scan),('Xóa khỏi hàng đợi',self.remove),('Mở output',self.open_output),('Gộp Excel',self.excel)]:
             b=ttk.Button(bar,text=title,command=fn); b.pack(side='left',padx=(0,5)); self.buttons.append(b)
         cols=('file','status','progress','detail'); self.tree=ttk.Treeview(self.main,columns=cols,show='headings',selectmode='extended'); self.tree.pack(fill='both',expand=True,side='left'); sb=ttk.Scrollbar(self.main,orient='vertical',command=self.tree.yview); sb.pack(side='right',fill='y'); self.tree.configure(yscrollcommand=sb.set)
         for k,t,w in [('file','PDF / Đường dẫn',400),('status','Trạng thái',100),('progress','Trang',100),('detail','Chi tiết',440)]: self.tree.heading(k,text=t); self.tree.column(k,width=w,minwidth=70,stretch=k in ('file','detail'))
@@ -43,6 +43,7 @@ class App(tk.Tk):
         field(6,0,'recovery_calls','Lượt phục hồi / PDF'); field(6,1,'recovery_tokens','Token phục hồi (ngưỡng mềm)'); field(6,2,'repair_max_pages','Vùng vá tối đa (trang)')
         field(7,0,'agy_cli','Lệnh hoặc đường dẫn Antigravity CLI',browse=True); field(7,1,'cli','Lệnh hoặc đường dẫn Codex CLI',browse=True); field(7,2,'effort','Reasoning effort (Codex)',['','none','minimal','low','medium','high','xhigh','max'])
         f=ttk.Frame(self.settings); f.grid(row=8,column=0,columnspan=3,sticky='ew',pady=6); self.config_controls.append(ttk.Checkbutton(f,text='Gộp Tong.xlsx cuối đợt',variable=self.vars['merge'])); self.config_controls[-1].pack(side='left')
+        field(5,0,'source','Nguồn trích xuất',SOURCES)
         for title,fn in [('Lưu cấu hình',self.save),('Tải model',lambda:self.query('models')),('Kiểm tra kết nối',lambda:self.query('login'))]:
             b=ttk.Button(f,text=title,command=fn); b.pack(side='left',padx=5); self.config_controls.append(b)
         ttk.Label(self.settings,text='Danh sách model / kết quả kết nối').grid(row=9,column=0,columnspan=3,sticky='w'); self.raw=tk.Text(self.settings,height=7,wrap='word',font=('Consolas',10)); self.raw.grid(row=10,column=0,columnspan=3,sticky='nsew'); self.settings.rowconfigure(10,weight=1)
@@ -143,7 +144,7 @@ class App(tk.Tk):
         if self.busy or self.control_busy: return
         c=self.save();
         if not c: return
-        self.set_busy(True); self.status.set('Đang chuyển / gộp Excel…'); self.pausebtn.config(state='disabled')
+        self.set_busy(True); self.status.set('Đang gộp Excel…'); self.pausebtn.config(state='disabled')
         def work():
             try:
                 with run_lock(STATE):
@@ -176,7 +177,8 @@ class App(tk.Tk):
         if s or self.busy:
             for k,v in {'files':f'{s.get("completed",0)} / {len(self.paths)}','pages':str(pages),'tokens':f'{tok["total_tokens"]:,}' if 'total_tokens' in tok else 'N/A','elapsed':time.strftime('%H:%M:%S',time.gmtime(elapsed)),'speed':f'{elapsed/pages:.2f}' if pages else '—','calls':str(s.get('calls',0))}.items(): self.kpis[k].set(v)
             text='PHIÊN HIỆN TẠI — token báo cáo, gồm phân loại + retry + batch\n\n'+'\n'.join(f'{k:22s}: {tok[k]:,}' if k in tok else f'{k:22s}: N/A' for k in TOKEN_KEYS)+f'\n\nLượt không có usage: {s.get("missing",0)} | PDF lỗi: {s.get("failures",0)}\nẢnh gửi (kể cả retry): {s.get("images",0)} | Ảnh context: {s.get("context_images",0)}\n\nCập nhật stream gần nhất (không cộng lại vào tổng):\n'+'\n'.join(f'{k}: {v}' for k,v in list(self.live.items())[-8:])+'\n\nLịch sử từng lượt: state/usage.jsonl'
-            if pages and "total_tokens" in tok: text+=f'\nToken báo cáo / trang mới (gồm retry): {tok["total_tokens"]/pages:,.1f}'
+            if pages and not s.get('missing', 0) and 'total_tokens' in tok:
+                text += f'\nToken báo cáo / trang mới (gồm retry): {tok["total_tokens"]/pages:,.1f}'
             self.hist.config(state='normal'); self.hist.delete('1.0','end'); self.hist.insert('end',text); self.hist.config(state='disabled')
         self.after(150,self.tick)
     def close(self):

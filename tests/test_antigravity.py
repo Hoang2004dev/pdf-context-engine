@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 import pymupdf
+from openpyxl import load_workbook
 
 from cli_engine import DEFAULT, InvalidPayload, Paused, RunError, Runner, Stream, check_connection, model_candidates, models_catalog, validate
 from page_locked import digest, output_files
@@ -33,7 +34,16 @@ else:
     assert '--ignore-user-config' in args
     assert {args[i+1] for i, arg in enumerate(args) if arg == '--disable'} == {'shell_tool', 'multi_agent', 'multi_agent_v2'}
     assert not (Path.cwd() / 'RUN_RULES.md').exists()
-    assert 'synthetic prompt' in sys.stdin.read()
+    prefix = 'model_instructions_file='
+    settings = [arg[len(prefix):] for arg in args if arg.startswith(prefix)]
+    instructions = Path(json.loads(settings[0]))
+    assert instructions.parent == Path.cwd()
+    assert 'Do not use tools.' in instructions.read_text(encoding='utf-8')
+    prompt = sys.stdin.read()
+    assert 'synthetic prompt' in prompt
+    image = args[args.index('--image') + 1]
+    assert Path(image).is_file()
+    assert image not in prompt
     (runtime / 'test_marker').touch()
     Path('answer.json').write_text('{"ok": true}', encoding='utf-8')
     print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 1, 'output_tokens': 1}}))
@@ -43,10 +53,12 @@ else:
             config = {**DEFAULT, 'provider': 'codex'}
             runner = Runner(config, base=root / 'state')
             runner.runtime_rules = 'Test rules'
+            image = root / 'PDF_PAGE_000001_180_88.jpg'
+            image.write_bytes(b'fake attachment for the test CLI')
             command = [sys.executable, '-c', fake_codex]
             with patch('cli_engine.ROOT', root), patch('cli_engine.executable', return_value=command):
                 self.assertEqual(check_connection(config), 'Logged in using ChatGPT')
-                self.assertEqual(runner.invoke('test', [], 'synthetic prompt', {}, lambda value: value),
+                self.assertEqual(runner.invoke('test', [image], 'synthetic prompt', {}, lambda value: value),
                                  {'ok': True})
             self.assertTrue((root / '.codex_runtime' / 'test_marker').is_file())
 
@@ -133,16 +145,19 @@ if mode == 'tool':
     update('tool_call', toolCallId='forbidden')
     sys.stdin.read()
     sys.exit()
+schema = json.loads(text['text'].split('\nJSON schema: ', 1)[1])
+assert 'codes' not in schema['properties']['rows']['items']['properties']
 assert len(images) == 3
 for index, image in enumerate(images, 1):
     assert set(image) == {'type', 'mimeType', 'data'}
     assert image['type'] == 'image' and image['mimeType'] == 'image/png'
-    with Image.open(BytesIO(base64.b64decode(image['data'], validate=True))) as page:
-        # Different source page sizes prove Python attached every image in physical order.
-        assert page.height == (150 + 20 * index) * 5 // 2 + 52, page.height
-rows = [
+    if mode == 'pipeline':
+        with Image.open(BytesIO(base64.b64decode(image['data'], validate=True))) as page:
+            # Different source page sizes prove Python attached every image in physical order.
+            assert page.height == (150 + 20 * index) * 5 // 2 + 52, page.height
+rows = [] if mode == 'empty' else [
     dict(page=index, status='read', number=str(index), date='', summary='Trang ' + str(index),
-         author='', folio='', codes='', notes='')
+         author='', folio='')
     for index in (2, 3, 1)
 ]
 body = '```json\n' + json.dumps({'rows': rows}) + '\n```'
@@ -186,10 +201,16 @@ class AntigravityTests(unittest.TestCase):
             meta=json.loads(files.marker.read_text(encoding='utf-8'))
             self.assertEqual((meta['provider'],meta['source_sha256']),('antigravity',before))
             self.assertEqual(digest(pdf),before)
-            lines=files.tsv.read_text(encoding='utf-8-sig').splitlines()
-            self.assertEqual([row.split('\t')[0] for row in lines],['STT','1','2','3'])
-            self.assertTrue(files.excel.is_file())
+            book=load_workbook(files.excel,read_only=True)
+            try:
+                rows=list(book.active.iter_rows(min_row=5,max_col=8,values_only=True))
+                self.assertEqual([row[0] for row in rows],[1,2,3])
+                self.assertTrue(all(row[6] is None for row in rows))
+            finally:
+                book.close()
             self.assertTrue((root/'output'/'Thong_ke.txt').is_file())
+            self.assertFalse((root/'output'/'BAO-CAO-RA-SOAT.md').exists())
+            self.assertFalse(list((root/'state').glob('review_queue.*')))
 
     def test_authentication_pauses_and_tool_result_is_rejected(self):
         for mode, expected in [('auth',Paused),('tool',InvalidPayload)]:
@@ -224,27 +245,55 @@ class AntigravityTests(unittest.TestCase):
     def page_answers(self, ids):
         return {'rows': [
             dict(page=index, status='read', number=str(index), date='', summary='Trang',
-                 author='', folio='', codes='', notes='', review_level='none', document_type='')
+                 author='', folio='', codes='')
             for index in ids
         ]}
+
+    def test_exhausted_batch_is_not_resent_after_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pdf, config = self.make_document(root, 3)
+            state = root / 'state'
+            command = [sys.executable, '-c', FAKE_AGY]
+            with patch('cli_engine.executable', return_value=[*command, 'empty']):
+                first = Runner(config, base=state).run([pdf])
+                resumed = Runner(config, base=state).run([pdf])
+
+            self.assertEqual((first['calls'], first['failures'], first['pages']), (2, 1, 0))
+            self.assertEqual((resumed['calls'], resumed['failures'], resumed['pages']), (0, 1, 0))
+            self.assertFalse(output_files(Path(config['output_root']), pdf.stem).marker.exists())
+            partial = next((state / 'partial_v33').rglob('*_CHUA_HOAN_THANH.json'))
+            self.assertEqual(json.loads(partial.read_text(encoding='utf-8'))['missing'], [1, 2, 3])
+            records = [json.loads(line) for line in (state / 'usage.jsonl').read_text(encoding='utf-8').splitlines()]
+            self.assertEqual([(record['recovery'], record['status']) for record in records],
+                             [(False, 'ERROR'), (True, 'ERROR')])
+
+            with patch('cli_engine.executable', return_value=[*command, 'valid']):
+                retried = Runner({**config, 'retry_review': True}, base=state).run([pdf])
+            self.assertEqual((retried['calls'], retried['completed'], retried['pages']), (1, 1, 3))
 
     def test_image_budget_splits_batches_and_recovery_only_gets_missing_id(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            pdf, config = self.make_document(root, 5)
+            pdf, config = self.make_document(root, 12)
             calls = []
+            missing = {2, 5, 6}
 
             def invoke(tag, images, prompt, schema, validator):
                 ids = [int(p.name.split('_')[2]) for p in images]
                 calls.append(ids)
-                return validator(self.page_answers(p for p in ids if p != 2 or ids == [2]))
+                if set(ids) == missing:
+                    self.assertIn('ID bắt buộc: 2,5-6.', prompt)
+                    return validator(self.page_answers(ids))
+                self.assertIn(f'ID bắt buộc: {ids[0]}-{ids[-1]}.', prompt)
+                return validator(self.page_answers(p for p in ids if p not in missing))
 
-            runner = Runner(config, base=root / 'state')
+            runner = Runner({**config, 'batch_pages': 4}, base=root / 'state')
             with patch('cli_engine.executable') as executable, \
-                    patch.object(antigravity, 'inline_image_size', return_value=12_000_000), \
+                    patch.object(antigravity, 'inline_image_size', return_value=9_000_000), \
                     patch.object(runner, 'invoke', side_effect=invoke):
                 self.assertEqual(runner.run([pdf])['completed'], 1)
-            self.assertEqual(calls, [[1, 2], [3, 4], [5], [2]])
+            self.assertEqual(calls, [[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12], [2, 5, 6]])
             executable.assert_called_once_with(runner.c)
             self.assertEqual(runner.c['provider'], 'antigravity')
 
