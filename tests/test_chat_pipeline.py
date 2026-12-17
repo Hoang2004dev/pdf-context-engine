@@ -454,3 +454,66 @@ class ChatPipelineTests(unittest.TestCase):
             self.assertIsNone(ws['G8'].value)
         finally:
             wb.close()
+
+    def test_image_byte_cap_and_subagent_group_partitioning(self):
+        from scripts.chat_pipeline import _group_batches_for_subagents
+
+        pdf = self.input_root / 'vb' / 'heavy.pdf'
+        _make_pdf(pdf, 5)
+        cap = 15_000
+        prep = prepare_pdf(
+            pdf,
+            route='van-ban-di',
+            pages_per_sheet=2,
+            max_image_bytes=cap,
+            input_root=self.input_root,
+            output_root=self.output_root,
+            state_root=self.state_root,
+        )
+        self.assertEqual(len(prep['batches']), 3)
+        for batch in prep['batches']:
+            self.assertEqual(batch['bytes'], Path(batch['image']).stat().st_size)
+            self.assertLessEqual(batch['bytes'], cap)
+
+        # Partitioning respects both max_sheets and max_bytes.
+        fake_batches = [
+            {'pages': [1, 2], 'image': 'a.jpg', 'bytes': 7_000_000},
+            {'pages': [3, 4], 'image': 'b.jpg', 'bytes': 7_000_000},
+            {'pages': [5, 6], 'image': 'c.jpg', 'bytes': 3_000_000},
+            {'pages': [7, 8], 'image': 'd.jpg', 'bytes': 3_000_000},
+        ]
+        groups = _group_batches_for_subagents(fake_batches, max_sheets=4, max_bytes=12 * 1024 * 1024)
+        self.assertEqual([g['pages'] for g in groups], [[1, 2], [3, 4, 5, 6], [7, 8]])
+        self.assertEqual([g['total_bytes'] for g in groups], [7_000_000, 10_000_000, 3_000_000])
+
+    def test_corners_mode_crops_top_left_and_right_at_high_dpi(self):
+        from PIL import Image
+
+        pdf = self.input_root / 'tp' / 'corners.pdf'
+        pdf.parent.mkdir(parents=True, exist_ok=True)
+        doc = pymupdf.open()
+        try:
+            for i in range(1, 8):
+                page = doc.new_page(width=595, height=842)
+                page.draw_rect(pymupdf.Rect(20, 20, 80, 60), color=(0, 0, 0), fill=(0, 0, 0))
+                page.draw_rect(pymupdf.Rect(515, 20, 575, 60), color=(0, 0, 0), fill=(0, 0, 0))
+            doc.save(pdf)
+        finally:
+            doc.close()
+
+        prep = prepare_pdf(
+            pdf,
+            route='tu-phap',
+            mode='corners',
+            input_root=self.input_root,
+            output_root=self.output_root,
+            state_root=self.state_root,
+        )
+        self.assertEqual([b['pages'] for b in prep['batches']], [[1, 2, 3, 4, 5, 6], [7]])
+        img_path = Path(prep['batches'][0]['image'])
+        self.assertEqual(img_path.parent.name, 'chat_batches_corners')
+        with Image.open(img_path) as im:
+            # 200 DPI card height for 6 pages should be ~600px per card (>3500px total), without full-page height.
+            self.assertGreater(im.width, 1400)
+            self.assertGreater(im.height, 3400)
+            self.assertLess(im.height, 4200)

@@ -22,6 +22,12 @@ DEFAULT_FULL_DPI = 150
 DEFAULT_QUALITY = 85
 DEFAULT_PAGES_PER_SHEET = 4
 DEFAULT_BODY_PAGES_PER_SHEET = 6
+DEFAULT_CORNERS_DPI = 200
+DEFAULT_CORNERS_PAGES_PER_SHEET = 6
+CORNER_HEIGHT_RATIO = 0.27
+MAX_BATCH_IMAGE_BYTES = 4 * 1024 * 1024
+DEFAULT_SUBAGENT_MAX_SHEETS = 4
+DEFAULT_SUBAGENT_MAX_BYTES = 12 * 1024 * 1024
 CROP_TOP_RATIOS = {'van-ban-di': 0.55}
 CROP_BOTTOM_START = 0.85
 # Civil status (tu-phap) forms place registration dates and official stamps across 58%-92%,
@@ -66,10 +72,28 @@ def load_chat_slots(cache_dir: Path, total_pages: int, route: str) -> dict[int, 
 
 
 def _crop_or_full_card(page_obj, page_num: int, dpi: int, mode: str, route: str, cs_rgb):
-    """Render one labeled page card (crops, body strip, or full page)."""
+    """Render one labeled page card (crops, body strip, corners strip, or full page)."""
     from PIL import Image, ImageDraw, ImageFont
 
+    try:
+        font = ImageFont.load_default(size=18)
+    except TypeError:
+        font = ImageFont.load_default()
+
     is_landscape = page_obj.rect.width >= page_obj.rect.height
+    if mode == 'corners':
+        effective_dpi = max(dpi, DEFAULT_CORNERS_DPI)
+        pix = page_obj.get_pixmap(dpi=effective_dpi, colorspace=cs_rgb, alpha=False)
+        img = Image.frombytes('RGB', (pix.width, pix.height), pix.samples)
+        w, h = img.size
+        ch = max(1, int(h * CORNER_HEIGHT_RATIO))
+        top_band = img.crop((0, 0, w, ch))
+        card = Image.new('RGB', (w, ch + 28), 'white')
+        card.paste(top_band, (0, 26))
+        draw = ImageDraw.Draw(card)
+        draw.text((10, 2), f'PDF PAGE {page_num:06d} (TOP: LEFT=CODES | RIGHT=FOLIO)', fill=(0, 0, 0), font=font)
+        return card
+
     use_full_card = mode == 'full' or is_landscape or route in FULL_PAGE_ROUTES
     effective_dpi = max(dpi, DEFAULT_FULL_DPI) if use_full_card else dpi
     pix = page_obj.get_pixmap(dpi=effective_dpi, colorspace=cs_rgb, alpha=False)
@@ -95,12 +119,78 @@ def _crop_or_full_card(page_obj, page_num: int, dpi: int, mode: str, route: str,
         card.paste(bot, (0, 22 + top.height + 4))
         header_label = f'PDF PAGE {page_num:06d}'
 
-    try:
-        font = ImageFont.load_default(size=18)
-    except TypeError:
-        font = ImageFont.load_default()
     ImageDraw.Draw(card).text((10, 2), header_label, fill=(0, 0, 0), font=font)
     return card
+
+
+def _encode_jpeg_under_limit(canvas, quality: int, max_bytes: int | None) -> bytes:
+    """Encode a PIL Image as JPEG, stepping down quality/scale only if exceeding max_bytes."""
+    from io import BytesIO
+    from PIL import Image
+
+    def _save(img, q: int) -> bytes:
+        buf = BytesIO()
+        img.save(buf, format='JPEG', quality=q, subsampling=0, optimize=True)
+        return buf.getvalue()
+
+    data = _save(canvas, quality)
+    if max_bytes is None or max_bytes <= 0 or len(data) <= max_bytes:
+        return data
+
+    for q in (75, 65, 55):
+        if q < quality:
+            data = _save(canvas, q)
+            if len(data) <= max_bytes:
+                return data
+
+    current = canvas
+    for scale in (0.85, 0.7, 0.55, 0.4):
+        new_size = (max(1, int(current.width * scale)), max(1, int(current.height * scale)))
+        resized = current.resize(new_size, Image.Resampling.LANCZOS)
+        data = _save(resized, 65)
+        if len(data) <= max_bytes:
+            return data
+    return data
+
+
+def _group_batches_for_subagents(
+    batches: list[dict],
+    *,
+    max_sheets: int = DEFAULT_SUBAGENT_MAX_SHEETS,
+    max_bytes: int = DEFAULT_SUBAGENT_MAX_BYTES,
+) -> list[dict]:
+    """Partition stitched batch images into size-bounded groups safe for one subagent call."""
+    groups: list[dict] = []
+    cur_pages: list[int] = []
+    cur_images: list[str] = []
+    cur_bytes = 0
+
+    for batch in batches:
+        b_bytes = int(batch.get('bytes', 0))
+        would_exceed_sheets = len(cur_images) >= max_sheets
+        would_exceed_bytes = bool(cur_images) and (cur_bytes + b_bytes > max_bytes)
+        if would_exceed_sheets or would_exceed_bytes:
+            groups.append({
+                'group': len(groups) + 1,
+                'pages': cur_pages,
+                'images': cur_images,
+                'total_bytes': cur_bytes,
+            })
+            cur_pages = []
+            cur_images = []
+            cur_bytes = 0
+        cur_pages.extend(batch['pages'])
+        cur_images.append(batch['image'])
+        cur_bytes += b_bytes
+
+    if cur_images:
+        groups.append({
+            'group': len(groups) + 1,
+            'pages': cur_pages,
+            'images': cur_images,
+            'total_bytes': cur_bytes,
+        })
+    return groups
 
 
 def _render_stitched_batches(
@@ -113,9 +203,9 @@ def _render_stitched_batches(
     quality: int,
     mode: str,
     route: str,
+    max_image_bytes: int | None = MAX_BATCH_IMAGE_BYTES,
 ) -> list[dict]:
     """Render requested pages into stitched JPEG sheets with PDF PAGE labels."""
-    from io import BytesIO
     from PIL import Image
 
     pymupdf = pe.module_pymupdf()
@@ -138,10 +228,9 @@ def _render_stitched_batches(
 
             tag = f'{mode}_{group[0]:04d}-{group[-1]:04d}_{dpi}dpi_q{quality}.jpg'
             out_path = batch_dir / tag
-            buf = BytesIO()
-            canvas.save(buf, format='JPEG', quality=quality, subsampling=0, optimize=True)
-            pe.atomic_write(out_path, buf.getvalue())
-            batches.append({'pages': group, 'image': str(out_path)})
+            data = _encode_jpeg_under_limit(canvas, quality, max_image_bytes)
+            pe.atomic_write(out_path, data)
+            batches.append({'pages': group, 'image': str(out_path), 'bytes': len(data)})
     return batches
 
 
@@ -155,6 +244,7 @@ def prepare_pdf(
     pages_per_sheet: int | None = None,
     dpi: int = DEFAULT_DPI,
     quality: int = DEFAULT_QUALITY,
+    max_image_bytes: int | None = MAX_BATCH_IMAGE_BYTES,
     input_root: Path = DEFAULT_INPUT,
     output_root: Path = DEFAULT_OUTPUT,
     state_root: Path = DEFAULT_STATE,
@@ -164,7 +254,12 @@ def prepare_pdf(
     if route not in pe.ROUTES:
         raise ValueError(f'Route không hợp lệ: {route}')
     if pages_per_sheet is None:
-        pages_per_sheet = DEFAULT_BODY_PAGES_PER_SHEET if mode == 'body' else DEFAULT_PAGES_PER_SHEET
+        if mode == 'body':
+            pages_per_sheet = DEFAULT_BODY_PAGES_PER_SHEET
+        elif mode == 'corners':
+            pages_per_sheet = DEFAULT_CORNERS_PAGES_PER_SHEET
+        else:
+            pages_per_sheet = DEFAULT_PAGES_PER_SHEET
     pdf = pe.canonical_path(pdf_path)
     folder = pe.output_folder(pdf, input_root, output_root)
     files = pl.output_files(folder, pdf.stem)
@@ -183,6 +278,7 @@ def prepare_pdf(
                 'excel': str(files.excel),
                 'marker': str(files.marker),
                 'batches': [],
+                'subagent_groups': [],
             }
         except (OSError, ValueError):
             pass
@@ -197,7 +293,7 @@ def prepare_pdf(
     else:
         target_pages = [p for p in range(1, total_pages + 1) if p not in slots]
 
-    batch_mode = 'full' if route in FULL_PAGE_ROUTES else mode
+    batch_mode = 'full' if (route in FULL_PAGE_ROUTES and mode != 'corners') else mode
     batch_dir = state_root / 'page_locked_v33' / source_sha / f'chat_batches_{batch_mode}'
     batches = (
         _render_stitched_batches(
@@ -209,6 +305,7 @@ def prepare_pdf(
             quality=quality,
             mode=batch_mode,
             route=route,
+            max_image_bytes=max_image_bytes,
         )
         if target_pages
         else []
@@ -224,6 +321,7 @@ def prepare_pdf(
         'target_pages': target_pages,
         'checkpoint_dir': str(cache_dir),
         'batches': batches,
+        'subagent_groups': _group_batches_for_subagents(batches),
     }
 
 
@@ -443,11 +541,12 @@ def main(argv: list[str] | None = None) -> int:
 
     p_prep = sub.add_parser('prepare', help='Render ảnh ghép gắn nhãn PDF PAGE cho chat Vision')
     add_common(p_prep)
-    p_prep.add_argument('--mode', default='crops', choices=['crops', 'body', 'full'])
+    p_prep.add_argument('--mode', default='crops', choices=['crops', 'body', 'full', 'corners'])
     p_prep.add_argument('--pages', default=None, help='Ví dụ: 1-5,10')
     p_prep.add_argument('--pages-per-sheet', type=int, default=None)
     p_prep.add_argument('--dpi', type=int, default=DEFAULT_DPI)
     p_prep.add_argument('--quality', type=int, default=DEFAULT_QUALITY)
+    p_prep.add_argument('--max-image-bytes', type=int, default=MAX_BATCH_IMAGE_BYTES)
     p_prep.add_argument('--force', action='store_true')
 
     p_commit = sub.add_parser('commit', help='Lưu checkpoint và xuất Excel/JSON/Thong_ke/Tong.xlsx')
@@ -469,6 +568,7 @@ def main(argv: list[str] | None = None) -> int:
             pages_per_sheet=args.pages_per_sheet,
             dpi=args.dpi,
             quality=args.quality,
+            max_image_bytes=args.max_image_bytes,
             input_root=args.input_root,
             output_root=args.output_root,
             state_root=args.state_root,

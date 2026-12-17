@@ -4,4 +4,4 @@ D Ghép tên loại đầy đủ một lần ở đầu (vd. Quyết định, K�
 Thân bài: Có tiêu đề thì giữ tên sẵn có và chỉ bổ sung tên nếu tiêu đề chưa nêu tên, vụ việc liên quan đến cá nhân. Đếm người trực tiếp liên quan, bỏ người chỉ ký, nhận hoặc được nhắc qua. Có 1–4 người thì thêm tên đọc rõ bằng cụm “đối với…”, “cho…”, “giữa… và…” phù hợp. Việc chung, trên 4 người hoặc không rõ tên thì giữ trích yếu chung. Có tiêu đề thì không lấy chi tiết khác từ thân bài.
 Thiếu tiêu đề: nêu chủ đề ngắn của chính trang, áp dụng cùng quy tắc tên loại (“Công văn về việc ...” nếu trang không có tên loại riêng) và tên riêng. Với quyết định về cá nhân/tổ chức, ưu tiên Điều 1. Danh sách 1–4 tổ chức ghi đủ; trên 4 ghi đại diện kèm “,...”.
 E Cơ quan phát hành, không lấy người ký. Nếu nguồn không ghi, dùng đơn vị mặc định nếu có.
-F Tờ số viết tay cùng trang, giữ số 0 đầu và khoảng thấy được. Không lấy số trang in, ID hay suy từ trang khác.
+F Số tờ nằm ở sát góc trên bên phải văn bản (viết tay cùng trang), giữ số 0 đầu và khoảng thấy được. Không lấy số trang in, ID hay suy từ trang khác. Văn bản đi không cần lấy mã kèm.
