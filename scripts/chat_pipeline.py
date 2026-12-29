@@ -17,16 +17,17 @@ from excel_output import KEYWORD, norm, write_excel
 from scripts import pdf_engine as pe
 
 CHAT_VERSION = 'chat-page-lock-v1'
-DEFAULT_DPI = 120
+DEFAULT_DPI = 115
 DEFAULT_FULL_DPI = 150
-DEFAULT_QUALITY = 85
+DEFAULT_VAN_BAN_DI_FULL_DPI = 115
+DEFAULT_QUALITY = 75
 DEFAULT_PAGES_PER_SHEET = 4
 DEFAULT_BODY_PAGES_PER_SHEET = 6
 DEFAULT_CORNERS_DPI = 200
 DEFAULT_CORNERS_PAGES_PER_SHEET = 6
 CORNER_HEIGHT_RATIO = 0.27
 MAX_BATCH_IMAGE_BYTES = 4 * 1024 * 1024
-DEFAULT_SUBAGENT_MAX_SHEETS = 4
+DEFAULT_SUBAGENT_MAX_SHEETS = 6
 DEFAULT_SUBAGENT_MAX_BYTES = 12 * 1024 * 1024
 CROP_TOP_RATIOS = {'van-ban-di': 0.55}
 CROP_BOTTOM_START = 0.85
@@ -95,7 +96,12 @@ def _crop_or_full_card(page_obj, page_num: int, dpi: int, mode: str, route: str,
         return card
 
     use_full_card = mode == 'full' or is_landscape or route in FULL_PAGE_ROUTES
-    effective_dpi = max(dpi, DEFAULT_FULL_DPI) if use_full_card else dpi
+    if route in FULL_PAGE_ROUTES:
+        effective_dpi = max(dpi, DEFAULT_FULL_DPI)
+    elif use_full_card:
+        effective_dpi = max(dpi, DEFAULT_VAN_BAN_DI_FULL_DPI)
+    else:
+        effective_dpi = dpi
     pix = page_obj.get_pixmap(dpi=effective_dpi, colorspace=cs_rgb, alpha=False)
     img = Image.frombytes('RGB', (pix.width, pix.height), pix.samples)
     w, h = img.size
@@ -218,13 +224,28 @@ def _render_stitched_batches(
             group = page_ids[idx:idx + pages_per_sheet]
             cards = [_crop_or_full_card(doc[p - 1], p, dpi, mode, route, pymupdf.csRGB) for p in group]
 
-            max_w = max(c.width for c in cards)
-            tot_h = sum(c.height for c in cards) + 6 * (len(cards) - 1)
-            canvas = Image.new('RGB', (max_w, tot_h), (230, 230, 230))
+            cols = 2 if len(cards) > 1 else 1
+            rows_cnt = (len(cards) + cols - 1) // cols
+            col_w = [
+                max(cards[r * cols + c_idx].width for r in range(rows_cnt) if r * cols + c_idx < len(cards))
+                for c_idx in range(cols)
+            ]
+            row_h = [
+                max(cards[r * cols + c_idx].height for c_idx in range(cols) if r * cols + c_idx < len(cards))
+                for r in range(rows_cnt)
+            ]
+            tot_w = sum(col_w) + 6 * (cols - 1)
+            tot_h = sum(row_h) + 6 * (rows_cnt - 1)
+            canvas = Image.new('RGB', (tot_w, tot_h), (230, 230, 230))
             y = 0
-            for c in cards:
-                canvas.paste(c, (0, y))
-                y += c.height + 6
+            for r in range(rows_cnt):
+                x = 0
+                for c_idx in range(cols):
+                    i = r * cols + c_idx
+                    if i < len(cards):
+                        canvas.paste(cards[i], (x, y))
+                    x += col_w[c_idx] + 6
+                y += row_h[r] + 6
 
             tag = f'{mode}_{group[0]:04d}-{group[-1]:04d}_{dpi}dpi_q{quality}.jpg'
             out_path = batch_dir / tag
@@ -239,7 +260,7 @@ def prepare_pdf(
     *,
     route: str = 'van-ban-di',
     author: str = '',
-    mode: str = 'crops',
+    mode: str = 'full',
     pages: str | None = None,
     pages_per_sheet: int | None = None,
     dpi: int = DEFAULT_DPI,
@@ -399,6 +420,7 @@ def commit_rows(
     state_root: Path = DEFAULT_STATE,
     merge: bool = True,
     replace_existing: bool = True,
+    source_mode: str | None = None,
 ) -> dict:
     """Validate and checkpoint rows; publish MAU.xlsx workbook, marker, stats, and Tong.xlsx when complete."""
     if route not in pe.ROUTES:
@@ -471,7 +493,7 @@ def commit_rows(
         'pages': total_pages,
         'xlsx_sha256': pl.digest(files.excel),
         'excel_folio_ranges': True,
-        'source_mode': 'chat-full' if route in FULL_PAGE_ROUTES else 'chat-crops',
+        'source_mode': source_mode or 'chat-full',
     }
     pe.atomic_json(files.marker, meta)
     stats_path = pl.write_batch_stats(folder, source_folder=pdf.parent)
@@ -541,17 +563,19 @@ def main(argv: list[str] | None = None) -> int:
 
     p_prep = sub.add_parser('prepare', help='Render ảnh ghép gắn nhãn PDF PAGE cho chat Vision')
     add_common(p_prep)
-    p_prep.add_argument('--mode', default='crops', choices=['crops', 'body', 'full', 'corners'])
+    p_prep.add_argument('--mode', default='full', choices=['crops', 'body', 'full', 'corners'])
     p_prep.add_argument('--pages', default=None, help='Ví dụ: 1-5,10')
     p_prep.add_argument('--pages-per-sheet', type=int, default=None)
     p_prep.add_argument('--dpi', type=int, default=DEFAULT_DPI)
     p_prep.add_argument('--quality', type=int, default=DEFAULT_QUALITY)
     p_prep.add_argument('--max-image-bytes', type=int, default=MAX_BATCH_IMAGE_BYTES)
     p_prep.add_argument('--force', action='store_true')
+    p_prep.add_argument('--compact', action='store_true', help='Lược bỏ mảng trùng lặp khi in stdout')
 
     p_commit = sub.add_parser('commit', help='Lưu checkpoint và xuất Excel/JSON/Thong_ke/Tong.xlsx')
     add_common(p_commit)
     p_commit.add_argument('--rows-file', type=Path, required=True, help='File JSON chứa rows')
+    p_commit.add_argument('--source-mode', default='chat-full', help='Ghi nhận chế độ ảnh nguồn vào marker')
     p_commit.add_argument('--no-merge', action='store_true', help='Không gộp Tong.xlsx')
 
     p_stat = sub.add_parser('status', help='Kiểm tra tiến độ checkpoint và xuất bản')
@@ -574,6 +598,16 @@ def main(argv: list[str] | None = None) -> int:
             state_root=args.state_root,
             force=args.force,
         )
+        if args.compact and res.get('status') == 'PENDING_EXTRACTION':
+            res = {
+                'status': res['status'],
+                'pdf': res['pdf'],
+                'route': res['route'],
+                'pages': res['pages'],
+                'committed': res['committed'],
+                'missing_count': len(res['missing']),
+                'subagent_groups': res['subagent_groups'],
+            }
     elif args.command == 'commit':
         raw = json.loads(args.rows_file.read_text(encoding='utf-8-sig'))
         res = commit_rows(
@@ -585,6 +619,7 @@ def main(argv: list[str] | None = None) -> int:
             output_root=args.output_root,
             state_root=args.state_root,
             merge=not args.no_merge,
+            source_mode=args.source_mode,
         )
     else:
         res = status_pdf(

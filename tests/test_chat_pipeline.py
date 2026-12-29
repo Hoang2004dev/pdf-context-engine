@@ -513,7 +513,53 @@ class ChatPipelineTests(unittest.TestCase):
         img_path = Path(prep['batches'][0]['image'])
         self.assertEqual(img_path.parent.name, 'chat_batches_corners')
         with Image.open(img_path) as im:
-            # 200 DPI card height for 6 pages should be ~600px per card (>3500px total), without full-page height.
-            self.assertGreater(im.width, 1400)
-            self.assertGreater(im.height, 3400)
-            self.assertLess(im.height, 4200)
+            # 200 DPI card height for 6 pages in 2x3 grid (~660px per card row, ~1989px total height).
+            self.assertGreater(im.width, 2800)
+            self.assertGreater(im.height, 1800)
+            self.assertLess(im.height, 2500)
+
+    def test_van_ban_di_default_full_dpi_max_sheets_and_compact_cli(self):
+        import json
+        import subprocess
+        import sys
+        from PIL import Image
+
+        pdf = self.input_root / 'vb' / 'opt.pdf'
+        _make_pdf(pdf, 1)
+        prep = prepare_pdf(
+            pdf,
+            route='van-ban-di',
+            input_root=self.input_root,
+            output_root=self.output_root,
+            state_root=self.state_root,
+        )
+        img_path = Path(prep['batches'][0]['image'])
+        self.assertEqual(img_path.parent.name, 'chat_batches_full')
+        with Image.open(img_path) as im:
+            # van-ban-di full mode uses 115 DPI (~1345px tall), saving ~41% pixels vs 150 DPI (>1700px).
+            self.assertLess(im.height, 1500)
+            self.assertGreater(im.height, 1250)
+
+        out = subprocess.check_output(
+            [
+                sys.executable,
+                'scripts/chat_pipeline.py',
+                'prepare',
+                str(pdf),
+                '--route',
+                'van-ban-di',
+                '--compact',
+                '--input-root',
+                str(self.input_root),
+                '--output-root',
+                str(self.output_root),
+                '--state-root',
+                str(self.state_root),
+            ],
+            text=True,
+            encoding='utf-8',
+        )
+        compact = json.loads(out)
+        self.assertIn('subagent_groups', compact)
+        self.assertNotIn('batches', compact)
+        self.assertEqual(compact['missing_count'], 1)
