@@ -391,7 +391,7 @@ def _normalize_row(raw: dict, *, route: str, default_author: str = '') -> dict:
     if item['status'] == 'read' and not item['summary'].strip():
         raise ValueError(
             f'Trang {page}: status="read" nhưng "summary" (cột D) đang trống; '
-            'hãy ghi trích yếu nội dung hoặc "[không rõ]"'
+            'hãy ghi trích yếu nội dung'
         )
     if (
         route == 'van-ban-di'
@@ -404,8 +404,6 @@ def _normalize_row(raw: dict, *, route: str, default_author: str = '') -> dict:
         )
     if item['status'] == 'blank' and any(item[k].strip() for k in pl.FIELDS):
         raise ValueError(f'Trang {page}: status="blank" không được chứa dữ liệu văn bản')
-    if item['status'] == 'unreadable' and not any(KEYWORD in norm(item[k]) for k in pl.FIELDS):
-        raise ValueError(f'Trang {page}: status="unreadable" phải có "{KEYWORD}" ở ít nhất một trường')
     return item
 
 

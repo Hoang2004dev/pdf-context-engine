@@ -298,18 +298,13 @@ def write_excel(rows, dest, *, replace=False, partial=False, route=None, blank_r
         ws.row_dimensions[3].height = 29
         ws.row_dimensions[4].height = 82
         blank_set = frozenset(blank_rows or ())
-        col_g_notes = doc_number_notes(
-            ((r, row[1]) for r, row in enumerate(rows, 5)),
-            route=route,
-            blank_rows=blank_set,
-        )
         for r, row in enumerate(rows, 5):
             lines = 1
             for c, value in enumerate(row, 1):
                 cell = ws.cell(r,c)
                 cell._style = copy.copy(body_styles[c-1])
                 if c == 7:
-                    value = col_g_notes.get(r, '')
+                    value = ''
                 if value != '':
                     if c == 1 and re.fullmatch(r'[1-9]\d*', value):
                         cell.value = int(value)

@@ -133,20 +133,15 @@ def verify_excel(path, rows=None, *, pages=None, folio_ranges=True, legacy=False
                         if (val is None or (isinstance(val, str) and not val.strip())) and not has_error_fill(cells[col - 1]):
                             raise ValueError(f'Ô trống chưa tô đỏ tại trang {p}, cột {get_column_letter(col)}')
         if not legacy and doc_checks:
-            expected_notes, bad_doc_rows = doc_number_anomalies(
+            _, bad_doc_rows = doc_number_anomalies(
                 ((r, b_val) for r, b_val, _, _ in doc_checks),
                 route=route,
                 blank_rows=skip_rows,
             )
             for row_num, _, g_val, b_is_red in doc_checks:
-                expected_g = expected_notes.get(row_num, '')
                 actual_g = '' if g_val is None else str(g_val)
-                if actual_g != expected_g:
-                    raise ValueError(
-                        f'Cột G có dữ liệu không hợp lệ tại trang {row_num - 4}'
-                        if not expected_g
-                        else f'Cột G thiếu hoặc sai ghi chú số ký hiệu tại trang {row_num - 4}'
-                    )
+                if actual_g != '':
+                    raise ValueError(f'Cột G có dữ liệu không hợp lệ tại trang {row_num - 4}')
                 if check_empty_fills and row_num in bad_doc_rows and not b_is_red:
                     raise ValueError(f'Số ký hiệu bất thường chưa tô đỏ tại trang {row_num - 4}, cột B')
         if check_empty_fills and not legacy and folio_checks:

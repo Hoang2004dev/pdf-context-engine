@@ -449,8 +449,8 @@ class ChatPipelineTests(unittest.TestCase):
             self.assertFalse(has_error_fill(ws['B8']))
             self.assertFalse(has_error_fill(ws['G6']))
             self.assertFalse(has_error_fill(ws['G7']))
-            self.assertEqual(ws['G6'].value, 'Số ký hiệu nhảy cóc từ 1 -> 3')
-            self.assertEqual(ws['G7'].value, 'Số ký hiệu trước lớn hơn sau: 3 -> 2')
+            self.assertIsNone(ws['G6'].value)
+            self.assertIsNone(ws['G7'].value)
             self.assertIsNone(ws['G8'].value)
         finally:
             wb.close()

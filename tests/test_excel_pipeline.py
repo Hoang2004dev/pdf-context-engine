@@ -170,19 +170,7 @@ class ExcelPipelineTests(unittest.TestCase):
             wb = load_workbook(target)
             try:
                 ws = wb['tp-nums'] if target.name == TONG else wb.active
-                expected_g = [
-                    None,
-                    'Số ký hiệu nhảy cóc từ 61 -> 67',
-                    'Số ký hiệu trước lớn hơn sau: 67 -> 62',
-                    None,
-                    None,
-                    'Số ký hiệu nhảy cóc từ 63 -> 66',
-                    'Số ký hiệu nhảy cóc từ 66 -> 68',
-                    'Số ký hiệu trước lớn hơn sau: 68 -> 65',
-                    None,
-                    None,
-                ]
-                self.assertEqual([ws[f'G{r}'].value for r in range(5, 15)], expected_g)
+                self.assertEqual([ws[f'G{r}'].value for r in range(5, 15)], [None] * 10)
                 self.assertEqual(
                     [has_error_fill(ws[f'B{r}']) for r in range(5, 15)],
                     [True, True, True, False, True, True, True, True, True, False],
