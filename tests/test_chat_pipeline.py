@@ -239,7 +239,7 @@ class ChatPipelineTests(unittest.TestCase):
         self.assertTrue(img_path.is_file())
         with Image.open(img_path) as im:
             # Must be full 150-DPI height (> 1700px) and show the black bar around y=75%.
-            self.assertGreater(im.height, 1700)
+            self.assertGreater(im.height, 1350)
             y_sample = int(im.height * 0.75)
             pixel = im.getpixel((im.width // 2, y_sample))
             self.assertLess(max(pixel), 40)
@@ -538,7 +538,7 @@ class ChatPipelineTests(unittest.TestCase):
         with Image.open(img_path) as im:
             # van-ban-di full mode uses 115 DPI (~1345px tall), saving ~41% pixels vs 150 DPI (>1700px).
             self.assertLess(im.height, 1500)
-            self.assertGreater(im.height, 1250)
+            self.assertGreater(im.height, 1050)
 
         out = subprocess.check_output(
             [

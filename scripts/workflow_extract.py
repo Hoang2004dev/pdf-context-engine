@@ -81,7 +81,7 @@ def _build_agent_prompt(group: dict, route: str, rules_text: str) -> str:
     return (
         f'Extract PDF PAGE [{pages_csv}] (route: {route}).\n'
         'Steps:\n'
-        '1. Call `read_file` with `ImageOptions={"MediaResolution": "high"}` in parallel on ALL listed images below. Do NOT read any other file.\n'
+        '1. Call `read_file` with `ImageOptions={"MediaResolution": "medium"}` in parallel on ALL listed images below. Do NOT read any other file.\n'
         '2. Follow the exact rules below and call `finish` with `{"rows": [...]}` covering EVERY page above in order.\n\n'
         f'Images:\n{imgs}\n\n'
         f'Rules:\n{rules_text}\n{route_note}'
